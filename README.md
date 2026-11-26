@@ -244,6 +244,26 @@ The full check exercises the actual planner → builder → reviewer → indepen
 
 The command exits 0 on full success, 1 on a validation failure, and 2 when required configuration or infrastructure is blocked. A blocked report is still written so missing provider configuration is explicit rather than silently treated as a pass. The run makes real provider requests and consumes the configured shared budget. GitHub Actions exposes a separate manual provider-smoke job; ordinary pushes and pull requests never require provider credentials.
 
+#### Run the live agent workflow with local Ollama
+
+KALDRAX can use four separate installed Ollama models through the native loopback-only API, **without a hosted API key**. Its client disables model thinking output and uses bounded JSON schemas for the builder, reviewer and evaluator. All generated changes must still pass strict source matching, Git staging, Docker tests, reviewer approval and evidence-backed evaluation. This is a real model test, not a guarantee of autonomous success.
+
+Start Ollama and Docker Desktop, verify that `docker info` works, and replace the example model IDs below with four distinct names from `ollama list`:
+
+```powershell
+$env:KALDRAX_PROVIDER = "ollama"
+$env:KALDRAX_OLLAMA_URL = "http://127.0.0.1:11434"
+$env:KALDRAX_PLANNER_MODEL = "openbmb/minicpm5:latest"
+$env:KALDRAX_MODEL = "qwen2.5:3b-instruct"
+$env:KALDRAX_REVIEWER_MODEL = "lfm3:1.7b"
+$env:KALDRAX_EVALUATOR_MODEL = "lfm3-vl:2b"
+$env:KALDRAX_LIVE_MAX_CYCLES = "3"
+.\.venv\Scripts\kaldrax.exe validate-live
+```
+
+The local provider sends no API key and refuses non-loopback URLs. Do not configure `KALDRAX_PROVIDER=ollama` when pointing at a hosted server. The default hosted OpenAI-compatible integration still requires HTTPS and API credentials. The validator uses a disposable Git fixture and never applies its patch to a real user repository.
+
+
 ### Docker sandbox for Python candidates
 
 Install and start Docker Engine, then pre-pull the fixed image:

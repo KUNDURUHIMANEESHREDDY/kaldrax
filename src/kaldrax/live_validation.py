@@ -17,15 +17,68 @@ from .engineering import RepositoryTeamCoordinator
 from .evaluation import LLMEvaluator
 from .embeddings import HostedEmbeddingProvider
 from .llm import OpenAICompatibleClient
+from .ollama import LocalOllamaClient
 from .memory import MemoryRecord, MemoryType, SQLiteMemoryStore
 from .models import Task
 from .workspace_sandbox import WorkspaceSandboxRunner
 
 
+# Ollama's native JSON-schema mode constrains local role outputs without
+# bypassing KALDRAX's exact-match, test, reviewer, or evidence checks.
+_LOCAL_ROLE_SCHEMAS: dict[str, dict[str, object]] = {
+    "builder": {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string"},
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old": {"type": "string"},
+                        "new": {"type": "string"},
+                    },
+                    "required": ["path", "old", "new"],
+                },
+            },
+        },
+        "required": ["summary", "edits"],
+    },
+    "reviewer": {
+        "type": "object",
+        "properties": {
+            "approved": {"type": "boolean"},
+            "findings": {"type": "array", "items": {"type": "string"}},
+            "summary": {"type": "string"},
+        },
+        "required": ["approved", "findings", "summary"],
+    },
+    "evaluator": {
+        "type": "object",
+        "properties": {
+            "criteria": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "criterion": {"type": "string"},
+                        "passed": {"type": "boolean"},
+                        "evidence": {"type": "string"},
+                    },
+                    "required": ["criterion", "passed", "evidence"],
+                },
+            },
+        },
+        "required": ["criteria"],
+    },
+}
+
+
 class MeasuredChatClient:
     """ChatClient adapter that records timing, failures and provider token usage."""
 
-    def __init__(self, role: str, model: str, client: OpenAICompatibleClient) -> None:
+    def __init__(self, role: str, model: str, client: OpenAICompatibleClient | LocalOllamaClient) -> None:
         self.role = role
         self.model = model
         self.client = client
@@ -234,9 +287,18 @@ def run_live_validation(*, artifacts: Path, timeout_seconds: int = 90) -> tuple[
         "reviewer": "KALDRAX_REVIEWER_MODEL",
         "evaluator": "KALDRAX_EVALUATOR_MODEL",
     }
+    provider = os.getenv("KALDRAX_PROVIDER", "openai").strip().lower()
+    if provider not in {"openai", "ollama"}:
+        report["status"] = "failed"
+        report["checks"]["provider_configuration"] = {
+            "status": "failed", "reason": "Unknown provider; expected openai or ollama.",
+        }
+        report["failures"].append("Unsupported KALDRAX_PROVIDER.")
+        report["artifact"] = str(_save_report(report, artifacts))
+        return 1, report
     api_key = os.getenv("KALDRAX_API_KEY", "").strip()
     models = {role: os.getenv(variable, "").strip() for role, variable in role_env.items()}
-    missing = (["KALDRAX_API_KEY"] if not api_key else []) + [
+    missing = (["KALDRAX_API_KEY"] if provider == "openai" and not api_key else []) + [
         variable for role, variable in role_env.items() if not models[role]
     ]
     if missing:
@@ -258,8 +320,12 @@ def run_live_validation(*, artifacts: Path, timeout_seconds: int = 90) -> tuple[
         return 1, report
 
     report["checks"]["provider_configuration"] = {
-        "status": "passed", "provider_base_url": os.getenv(
-            "KALDRAX_BASE_URL", "https://api.openai.com/v1"
+        "status": "passed",
+        "provider": provider,
+        "provider_base_url": (
+            os.getenv("KALDRAX_OLLAMA_URL", "http://127.0.0.1:11434")
+            if provider == "ollama" else
+            os.getenv("KALDRAX_BASE_URL", "https://api.openai.com/v1")
         ),
         "models": models,
     }
@@ -290,13 +356,24 @@ def run_live_validation(*, artifacts: Path, timeout_seconds: int = 90) -> tuple[
     clients: dict[str, MeasuredChatClient] = {}
     try:
         for role, model in models.items():
-            raw = OpenAICompatibleClient(
-                api_key=api_key, model=model, base_url=base_url,
-                timeout=float(os.getenv("KALDRAX_TIMEOUT_SECONDS", "60")),
-                max_tokens=int(os.getenv("KALDRAX_MAX_TOKENS", "2048")),
-                token_parameter=os.getenv("KALDRAX_TOKEN_PARAMETER", "max_completion_tokens"),
-                budget=budget,
-            )
+            if provider == "ollama":
+                raw = LocalOllamaClient(
+                    model=model,
+                    base_url=os.getenv("KALDRAX_OLLAMA_URL", "http://127.0.0.1:11434"),
+                    timeout=float(os.getenv("KALDRAX_TIMEOUT_SECONDS", "60")),
+                    max_tokens=int(os.getenv("KALDRAX_MAX_TOKENS", "2048")),
+                    response_schema=_LOCAL_ROLE_SCHEMAS.get(role),
+                    budget=budget,
+                )
+            else:
+                raw = OpenAICompatibleClient(
+                    api_key=api_key, model=model, base_url=base_url,
+                    timeout=float(os.getenv("KALDRAX_TIMEOUT_SECONDS", "60")),
+                    max_tokens=int(os.getenv("KALDRAX_MAX_TOKENS", "2048")),
+                    token_parameter=os.getenv("KALDRAX_TOKEN_PARAMETER", "max_completion_tokens"),
+                    allow_local_http=os.getenv("KALDRAX_ALLOW_LOCAL_HTTP") == "1",
+                    budget=budget,
+                )
             clients[role] = MeasuredChatClient(role, model, raw)
 
         with tempfile.TemporaryDirectory(prefix="kaldrax-live-validation-") as folder:
@@ -323,7 +400,7 @@ def run_live_validation(*, artifacts: Path, timeout_seconds: int = 90) -> tuple[
                 verify_module="unittest",
                 verify_args=("discover", "-s", "tests", "-v"),
                 timeout_seconds=timeout_seconds,
-                max_cycles=1,
+                max_cycles=int(os.getenv("KALDRAX_LIVE_MAX_CYCLES", "2")),
                 budget=budget,
             ).run(task, apply_changes=True)
             verification = team.verification or {}

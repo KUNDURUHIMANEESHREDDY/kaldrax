@@ -1,11 +1,13 @@
 import json
 import subprocess
 
+import pytest
+
 from kaldrax.engineering import RepositoryTeamCoordinator
 from kaldrax.evaluation import CriteriaEvaluator
 from kaldrax.models import RunStatus, Task
 from kaldrax.sandbox import SandboxResult
-from kaldrax.workspace import RepositoryWorkspace
+from kaldrax.workspace import RepositoryWorkspace, WorkspaceError
 from kaldrax.workspace_sandbox import WorkspaceVerificationSuiteResult
 
 
@@ -415,3 +417,140 @@ def test_repository_team_full_profile_rejects_ci_quality_benchmark_failure(tmp_p
     assert report.verification["steps"][4]["name"] == "python_3_13_deterministic_ci_quality"
     assert report.verification["steps"][4]["status"] == "failed"
     assert "line.split" in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+def test_structured_edit_generates_valid_contextual_git_patch(tmp_path):
+    root = tmp_path / "structured"
+    init_csv_repo(root)
+    workspace = RepositoryWorkspace(root)
+    snapshot = workspace.capture()
+    response = json.dumps({
+        "summary": "Switch CSV separator for a targeted fixture.",
+        "edits": [{
+            "path": "csv_reader.py",
+            "old": 'line.split(",")',
+            "new": 'line.split(";")',
+        }],
+    })
+    summary, patch = RepositoryTeamCoordinator._parse_builder_output(response, snapshot)
+    assert "separator" in summary
+    assert patch.startswith("diff --git a/csv_reader.py b/csv_reader.py\n")
+    assert "line.split(\";\")" in patch
+    with workspace.staged_patch(snapshot, patch) as (staged, paths):
+        assert paths == ("csv_reader.py",)
+        assert 'line.split(";")' in (staged / "csv_reader.py").read_text(encoding="utf-8")
+    assert 'line.split(",")' in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+def test_structured_edits_reject_invented_context_and_unseen_paths(tmp_path):
+    root = tmp_path / "strict"
+    init_csv_repo(root)
+    snapshot = RepositoryWorkspace(root).capture()
+    for edit in (
+        {"path": "csv_reader.py", "old": "divide(left, right)", "new": "return 1"},
+        {"path": "secrets.env", "old": "secret", "new": "exfiltrated"},
+    ):
+        response = json.dumps({"summary": "An unsupported edit", "edits": [edit]})
+        with pytest.raises(WorkspaceError):
+            RepositoryTeamCoordinator._parse_builder_output(response, snapshot)
+
+
+def test_repository_team_accepts_structured_edits_only_after_acceptance_gates(tmp_path):
+    root = tmp_path / "structured-flow"
+    init_csv_repo(root)
+    coordinator, task = make_coordinator(root, SuccessfulSandbox())
+
+    class StructuredBuilder:
+        def complete(self, *, system_prompt, user_prompt):
+            assert "edits" in json.loads(user_prompt)["preferred_response"]
+            return json.dumps({
+                "summary": "Replace the split parser with csv.reader.",
+                "edits": [{
+                    "path": "csv_reader.py",
+                    "old": '    return [line.split(",") for line in source.splitlines() if line.strip()]',
+                    "new": (
+                        '    rows = __import__("csv").reader(__import__("io").StringIO(source))\n'
+                        '    return [row for row in rows if row and any(field.strip() for field in row)]'
+                    ),
+                }],
+            })
+
+    coordinator.builder = StructuredBuilder()
+    report = coordinator.run(task, apply_changes=True)
+    assert report.status is RunStatus.PASSED
+    assert report.applied is True
+    assert 'rows = __import__("csv").reader' in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+def test_structured_edits_match_lf_model_text_against_crlf_snapshot(tmp_path):
+    from kaldrax.workspace import WorkspaceFile, WorkspaceSnapshot
+
+    root = tmp_path / "windows-line-endings"
+    init_csv_repo(root)
+    workspace = RepositoryWorkspace(root)
+    snapshot = workspace.capture()
+    crlf_snapshot = WorkspaceSnapshot(
+        root=snapshot.root, head=snapshot.head,
+        files=tuple(
+            WorkspaceFile(item.path, item.content.replace("\r\n", "\n").replace("\n", "\r\n"))
+            for item in snapshot.files
+        ),
+        omitted_paths=snapshot.omitted_paths,
+        total_bytes=snapshot.total_bytes,
+        submodule_paths=snapshot.submodule_paths,
+    )
+    old = 'def parse_rows(source: str) -> list[list[str]]:\n'
+    new = 'def parse_rows(source: str) -> list[list[str]]:\n'
+    old += '    return [line.split(",") for line in source.splitlines() if line.strip()]\n'
+    new += '    return [line.split(";") for line in source.splitlines() if line.strip()]\n'
+    response = json.dumps({
+        "summary": "Preserve exact line-ending-independent model edits.",
+        "edits": [{"path": "csv_reader.py", "old": old, "new": new}],
+    })
+    _, patch = RepositoryTeamCoordinator._parse_builder_output(response, crlf_snapshot)
+    with workspace.staged_patch(snapshot, patch) as (staged, _):
+        assert 'line.split(";")' in (staged / "csv_reader.py").read_text(encoding="utf-8")
+
+
+def test_structured_python_edits_normalize_only_semantics_preserving_whitespace(tmp_path):
+    root = tmp_path / "formatting"
+    init_csv_repo(root)
+    workspace = RepositoryWorkspace(root)
+    snapshot = workspace.capture()
+    source = next(item.content.replace("\r\n", "\n") for item in snapshot.files if item.path == "csv_reader.py")
+    replacement = source.replace('line.split(",")', 'line.split(";")').rstrip("\n") + "\n    "
+    response = json.dumps({
+        "summary": "Apply the model edit with whitespace-only blank lines and omitted final newline.",
+        "edits": [{"path": "csv_reader.py", "old": source, "new": replacement}],
+    })
+    _, patch = RepositoryTeamCoordinator._parse_builder_output(response, snapshot)
+    assert "\n+    \n" not in patch
+    with workspace.staged_patch(snapshot, patch) as (staged, _):
+        content = (staged / "csv_reader.py").read_text(encoding="utf-8")
+        assert content.endswith("\n")
+        assert "    \n" not in content
+        assert 'line.split(";")' in content
+
+
+def test_failed_sandbox_stderr_reaches_next_builder_as_untrusted_diagnostic(tmp_path):
+    root = tmp_path / "sandbox-feedback"
+    init_csv_repo(root)
+
+    class ImportFailureSandbox(SuccessfulSandbox):
+        def run_workspace(self, workspace, *, module, module_args, timeout_seconds):
+            return SandboxResult(
+                exit_code=1, stdout="Ran 1 test in 0.001s\nFAILED",
+                stderr="ImportError: cannot import name 'parse_rows' from 'csv_reader'",
+                duration_ms=20, timed_out=False, output_truncated=False,
+                container_image="fake:latest",
+            )
+
+    coordinator, task = make_coordinator(root, ImportFailureSandbox())
+    coordinator.max_cycles = 2
+    report = coordinator.run(task, apply_changes=False)
+    assert report.status is RunStatus.LIMIT_REACHED
+    assert len(coordinator.builder.prompts) == 2
+    second_feedback = coordinator.builder.prompts[1][1]["feedback"]
+    assert any("Untrusted sandbox diagnostic" in item for item in second_feedback)
+    assert any("ImportError: cannot import name" in item for item in second_feedback)
+    assert 'line.split(",")' in (root / "csv_reader.py").read_text(encoding="utf-8")

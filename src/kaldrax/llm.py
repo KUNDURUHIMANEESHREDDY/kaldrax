@@ -48,6 +48,7 @@ class OpenAICompatibleClient:
         timeout: float = 60.0,
         max_tokens: int = 2048,
         token_parameter: str = "max_completion_tokens",
+        allow_local_http: bool = False,
         opener: Callable[..., object] = urlopen,
         budget: RunBudget | None = None,
     ) -> None:
@@ -56,15 +57,25 @@ class OpenAICompatibleClient:
         if not model.strip():
             raise ValueError("model must not be empty")
         parsed = urlsplit(base_url)
+        # Permit plaintext only on the operator's own loopback interface, and
+        # only after an explicit opt-in. Never permit HTTP on a LAN or public host.
+        local_http = (
+            allow_local_http
+            and parsed.scheme == "http"
+            and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        )
         if (
-            parsed.scheme != "https"
+            (parsed.scheme != "https" and not local_http)
             or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
             or parsed.query
             or parsed.fragment
         ):
-            raise ValueError("base_url must be an HTTPS URL without credentials, query, or fragment")
+            raise ValueError(
+                "base_url must use HTTPS (or explicitly permitted loopback HTTP) "
+                "without credentials, query, or fragment"
+            )
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
         if max_tokens < 1:

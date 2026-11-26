@@ -216,3 +216,44 @@ def test_provider_request_timeout_is_capped_by_remaining_run_deadline(monkeypatc
     )
     assert client.complete(system_prompt="s", user_prompt="u") == "bounded"
     assert observed["timeout"] == 1.0
+
+
+@pytest.mark.parametrize("base_url", (
+    "http://127.0.0.1:11434/v1",
+    "http://localhost:11434/v1",
+    "http://[::1]:11434/v1",
+))
+def test_explicit_local_http_is_accepted_only_for_loopback(base_url):
+    seen = {}
+
+    def opener(request, timeout):
+        seen["url"] = request.full_url
+        return FakeResponse(json.dumps({
+            "choices": [{"message": {"content": "local response"}}],
+        }).encode())
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        OpenAICompatibleClient(api_key="ollama", model="local", base_url=base_url)
+    client = OpenAICompatibleClient(
+        api_key="ollama", model="local", base_url=base_url,
+        allow_local_http=True, opener=opener,
+    )
+    assert client.complete(system_prompt="s", user_prompt="u") == "local response"
+    assert seen["url"] == base_url + "/chat/completions"
+
+
+@pytest.mark.parametrize("base_url", (
+    "http://192.168.1.5:11434/v1",
+    "http://10.0.0.1:11434/v1",
+    "http://ollama.internal:11434/v1",
+    "http://127.0.0.1.attacker.example:11434/v1",
+    "http://user:pass@127.0.0.1:11434/v1",
+    "http://127.0.0.1:11434/v1?key=123",
+    "file:///tmp/model",
+))
+def test_local_http_opt_in_still_rejects_remote_or_unsafe_urls(base_url):
+    with pytest.raises(ValueError, match="HTTPS"):
+        OpenAICompatibleClient(
+            api_key="ollama", model="local", base_url=base_url,
+            allow_local_http=True,
+        )

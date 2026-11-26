@@ -1,0 +1,133 @@
+"""Loopback-only native Ollama adapter with disabled thinking and shared run budgets."""
+from __future__ import annotations
+
+import json
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+from .budgets import BudgetReservation, RunBudget
+from .llm import ChatCompletion, ChatUsage, LLMProviderError
+
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+class LocalOllamaClient:
+    """No credential or remote transport is permitted for this local provider."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str = "http://127.0.0.1:11434",
+        timeout: float = 60.0,
+        max_tokens: int = 2048,
+        response_schema: dict[str, object] | None = None,
+        budget: RunBudget | None = None,
+        opener=urlopen,
+    ) -> None:
+        parsed = urlsplit(base_url)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+        ):
+            raise ValueError("native Ollama endpoint must use HTTP loopback without credentials or paths")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must not be empty")
+        if timeout <= 0 or max_tokens < 1:
+            raise ValueError("timeout and max_tokens must be positive")
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.max_tokens = max_tokens
+        if response_schema is not None:
+            if not isinstance(response_schema, dict) or len(json.dumps(response_schema)) > 10000:
+                raise ValueError("local response schema must be a bounded JSON object")
+        self.response_schema = response_schema
+        self.budget = budget
+        self._opener = opener
+
+    def complete(self, *, system_prompt: str, user_prompt: str) -> str:
+        return self.complete_with_usage(system_prompt=system_prompt, user_prompt=user_prompt).content
+
+    def complete_with_usage(self, *, system_prompt: str, user_prompt: str) -> ChatCompletion:
+        prompt_bytes = len((system_prompt + user_prompt).encode("utf-8"))
+        reservation: BudgetReservation | None = None
+        tokens = self.max_tokens
+        timeout = self.timeout
+        if self.budget is not None:
+            reservation = self.budget.reserve(prompt_bytes, tokens)
+            tokens = reservation.output_tokens_reserved
+            timeout = min(self.timeout, self.budget.remaining_seconds())
+
+        message = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "think": False,
+            "stream": False,
+            "options": {"num_predict": tokens},
+        }
+        if self.response_schema is not None:
+            message["format"] = self.response_schema
+        payload = json.dumps(message).encode("utf-8")
+        request = Request(
+            self.base_url + "/api/chat",
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener(request, timeout=timeout) as response:
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+        except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            if reservation is not None:
+                self.budget.record_failed_request(reservation)
+            code = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+            raise LLMProviderError(f"Local Ollama request failed: {code}") from None
+        except Exception as exc:
+            if reservation is not None:
+                self.budget.record_failed_request(reservation)
+            raise LLMProviderError(f"Local Ollama request failed: {type(exc).__name__}") from None
+
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            if reservation is not None:
+                self.budget.record_failed_request(reservation)
+            raise LLMProviderError("Local Ollama response exceeded the 4 MiB limit")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            content = data["message"]["content"]
+        except (UnicodeError, ValueError, KeyError, TypeError):
+            if reservation is not None:
+                self.budget.record_failed_request(reservation)
+            raise LLMProviderError("Local Ollama returned an invalid response") from None
+        if not isinstance(content, str) or not content.strip():
+            if reservation is not None:
+                self.budget.record_failed_request(reservation)
+            raise LLMProviderError("Local Ollama returned empty output")
+
+        input_tokens, output_tokens = data.get("prompt_eval_count"), data.get("eval_count")
+        valid_usage = all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in (input_tokens, output_tokens)
+        )
+        if self.budget is not None and reservation is not None:
+            self.budget.settle(
+                reservation,
+                prompt_tokens=input_tokens if valid_usage else None,
+                completion_tokens=output_tokens if valid_usage else None,
+                completion_bytes=len(content.encode("utf-8")),
+            )
+        if not valid_usage:
+            input_tokens, output_tokens = prompt_bytes, len(content.encode("utf-8"))
+        return ChatCompletion(
+            content.strip(),
+            ChatUsage(input_tokens, output_tokens, input_tokens + output_tokens, estimated=not valid_usage),
+        )

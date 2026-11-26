@@ -156,3 +156,33 @@ def test_live_validation_runs_full_team_workflow_with_fake_provider_and_docker(
     assert report["token_usage"]["completion_tokens"] > 0
     assert "test-only-secret" not in json.dumps(report)
     assert __import__("pathlib").Path(report["artifact"]).exists()
+
+
+def test_native_ollama_mode_requires_no_api_key_but_checks_models(tmp_path, monkeypatch):
+    from kaldrax import live_validation
+    monkeypatch.setenv("KALDRAX_PROVIDER", "ollama")
+    monkeypatch.delenv("KALDRAX_API_KEY", raising=False)
+    for name, model in (
+        ("KALDRAX_PLANNER_MODEL", "local-planner"),
+        ("KALDRAX_MODEL", "local-builder"),
+        ("KALDRAX_REVIEWER_MODEL", "local-reviewer"),
+        ("KALDRAX_EVALUATOR_MODEL", "local-evaluator"),
+    ):
+        monkeypatch.setenv(name, model)
+    monkeypatch.setattr(live_validation, "_check_docker", lambda report: False)
+    monkeypatch.setattr(live_validation, "_check_memory", lambda report, artifacts: True)
+
+    code, report = run_live_validation(artifacts=tmp_path)
+    assert code == 2
+    assert report["checks"]["provider_configuration"]["status"] == "passed"
+    assert report["checks"]["provider_configuration"]["provider"] == "ollama"
+    assert "KALDRAX_API_KEY" not in report["checks"]["provider_configuration"].get("missing", [])
+    assert any("Docker is required" in failure for failure in report["failures"])
+
+
+def test_unknown_provider_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("KALDRAX_PROVIDER", "remote-http-unverified")
+    code, report = run_live_validation(artifacts=tmp_path)
+    assert code == 1
+    assert report["status"] == "failed"
+    assert report["checks"]["provider_configuration"]["status"] == "failed"

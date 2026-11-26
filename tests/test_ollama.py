@@ -1,0 +1,99 @@
+import json
+from urllib.error import URLError
+
+import pytest
+
+from kaldrax.budgets import RunBudget
+from kaldrax.llm import LLMProviderError
+from kaldrax.ollama import LocalOllamaClient
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self.data = json.dumps(data).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, limit):
+        return self.data[:limit]
+
+
+def test_native_ollama_disables_thinking_and_records_actual_usage():
+    seen = {}
+
+    def opener(req, timeout):
+        seen["url"] = req.full_url
+        seen["payload"] = json.loads(req.data)
+        seen["timeout"] = timeout
+        return FakeResponse({
+            "message": {"role": "assistant", "content": '{"ok":true}', "thinking": "not surfaced"},
+            "prompt_eval_count": 12,
+            "eval_count": 8,
+        })
+
+    budget = RunBudget(max_calls=1)
+    client = LocalOllamaClient(
+        model="test-model", budget=budget, opener=opener,
+        base_url="http://127.0.0.1:11434", timeout=14, max_tokens=250,
+    )
+    result = client.complete_with_usage(system_prompt="system", user_prompt="user")
+    assert result.content == '{"ok":true}'
+    assert result.usage.prompt_tokens == 12
+    assert result.usage.completion_tokens == 8
+    assert result.usage.estimated is False
+    assert seen["url"] == "http://127.0.0.1:11434/api/chat"
+    assert seen["payload"]["think"] is False
+    assert seen["payload"]["stream"] is False
+    assert seen["payload"]["options"]["num_predict"] == 250
+    assert "Authorization" not in str(seen)
+    assert seen["timeout"] <= 14
+    assert budget.snapshot().calls == 1
+
+
+@pytest.mark.parametrize("url", [
+    "https://api.remote.example",
+    "http://192.168.1.10:11434",
+    "http://10.0.0.2:11434",
+    "http://127.0.0.1.evil.example:11434",
+    "http://localhost:11434/extra",
+    "http://user:pass@127.0.0.1:11434",
+    "http://localhost:11434?token=x",
+])
+def test_native_ollama_never_accepts_non_loopback_urls(url):
+    with pytest.raises(ValueError, match="loopback"):
+        LocalOllamaClient(model="m", base_url=url)
+
+
+def test_native_ollama_unavailable_endpoint_fails_closed():
+    def opener(*_, **__):
+        raise URLError("connection refused")
+
+    client = LocalOllamaClient(model="m", opener=opener)
+    with pytest.raises(LLMProviderError, match="URLError"):
+        client.complete(system_prompt="s", user_prompt="u")
+
+
+def test_native_ollama_empty_output_rejected():
+    client = LocalOllamaClient(
+        model="m", opener=lambda *_a, **_kw: FakeResponse({"message": {"content": " "}})
+    )
+    with pytest.raises(LLMProviderError, match="empty"):
+        client.complete(system_prompt="s", user_prompt="u")
+
+
+def test_native_ollama_accepts_role_json_schema():
+    seen = {}
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+
+    def opener(req, timeout):
+        seen.update(json.loads(req.data))
+        return FakeResponse({"message": {"content": '{"ok":true}'}, "prompt_eval_count": 5, "eval_count": 5})
+
+    client = LocalOllamaClient(model="local-role", response_schema=schema, opener=opener)
+    assert client.complete(system_prompt="json", user_prompt="go") == '{"ok":true}'
+    assert seen["format"] == schema
+    assert seen["think"] is False
