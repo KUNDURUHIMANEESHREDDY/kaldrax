@@ -62,52 +62,93 @@ class LLMEvaluator:
             "A criterion passes only when the candidate actually satisfies its meaning. "
             "For every passing criterion, provide a short quote copied verbatim from the "
             "candidate as evidence. If no exact supporting quote exists, mark it false. "
-            "Do not infer that tests or actions ran without evidence. Return JSON only in "
-            "this shape: {\"criteria\":[{\"criterion\":string,\"passed\":boolean,"
-            "\"evidence\":string}]} . Include every criterion exactly once."
+            "Do not infer that tests or actions ran without evidence. "
+            'Return only JSON: {"criteria":[{"criterion":"exact criterion",'
+            '"passed":true,"evidence":"verbatim supporting excerpt"}]}. '
+            "Include each original criterion exactly once, with no duplicates."
         )
-        user_prompt = json.dumps(
-            {
-                "objective": task.objective,
-                "acceptance_criteria": list(task.acceptance_criteria),
-                "candidate": candidate,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        raw = self.client.complete(system_prompt=system_prompt, user_prompt=user_prompt)
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            raise EvaluationError("LLM evaluator returned invalid JSON") from None
-        if not isinstance(payload, dict) or not isinstance(payload.get("criteria"), list):
-            raise EvaluationError("LLM evaluator response must contain a criteria array")
+        payload = {
+            "objective": task.objective,
+            "acceptance_criteria": list(task.acceptance_criteria),
+            "candidate": candidate,
+        }
 
-        expected = set(task.acceptance_criteria)
-        results: dict[str, tuple[bool, str]] = {}
-        for item in payload["criteria"]:
-            if not isinstance(item, dict):
-                raise EvaluationError("Each evaluator criterion result must be an object")
-            criterion = item.get("criterion")
-            if not isinstance(criterion, str):
-                raise EvaluationError("Criterion name must be a string")
-            passed = item.get("passed")
-            quote = item.get("evidence", "")
-            if criterion not in expected:
-                raise EvaluationError("LLM evaluator returned an unknown criterion")
-            if criterion in results:
-                raise EvaluationError("LLM evaluator returned a duplicate criterion")
-            if not isinstance(passed, bool) or not isinstance(quote, str):
-                raise EvaluationError("Criterion results require boolean passed and string evidence")
-            verified = passed and bool(quote.strip()) and quote in candidate
-            results[criterion] = (verified, quote if verified else "")
+        def parse_reply(raw: str) -> tuple[dict[str, tuple[bool, str]], list[str]]:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                raise EvaluationError("LLM evaluator returned invalid JSON") from None
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("criteria"), list):
+                raise EvaluationError("LLM evaluator response must contain a criteria array")
+            expected = set(task.acceptance_criteria)
+            results: dict[str, tuple[bool, str]] = {}
+            mismatched: list[str] = []
+            for item in parsed["criteria"]:
+                if not isinstance(item, dict):
+                    raise EvaluationError("Each evaluator criterion result must be an object")
+                criterion = item.get("criterion")
+                if not isinstance(criterion, str):
+                    raise EvaluationError("Criterion name must be a string")
+                passed = item.get("passed")
+                quote = item.get("evidence", "")
+                if criterion not in expected:
+                    raise EvaluationError("LLM evaluator returned an unknown criterion")
+                if criterion in results:
+                    raise EvaluationError("LLM evaluator returned a duplicate criterion")
+                if not isinstance(passed, bool) or not isinstance(quote, str):
+                    raise EvaluationError(
+                        "Criterion results require boolean passed and string evidence"
+                    )
+                if passed and (not quote.strip() or quote not in candidate):
+                    mismatched.append(criterion)
+                verified = passed and bool(quote.strip()) and quote in candidate
+                results[criterion] = (verified, quote if verified else "")
+            if set(results) != expected:
+                raise EvaluationError("LLM evaluator must return every acceptance criterion exactly once")
+            return results, mismatched
 
-        if set(results) != expected:
-            raise EvaluationError("LLM evaluator must return every acceptance criterion exactly once")
+        # One correction of each kind is permitted, capped at three total calls.
+        # No repair changes source evidence or relaxes any acceptance check.
+        for _attempt in range(3):
+            raw = self.client.complete(
+                system_prompt=system_prompt,
+                user_prompt=json.dumps(payload, ensure_ascii=False, indent=2),
+            )
+            try:
+                results, invalid_quote_criteria = parse_reply(raw)
+            except EvaluationError as exc:
+                if "schema_retry" not in payload:
+                    payload["schema_retry"] = {
+                        "prior_validation_error": str(exc)[:280],
+                        "required_action": (
+                            "Return exactly one criterion object for EACH original "
+                            "acceptance criterion, with its exact original name. "
+                            "No missing, duplicate, or unknown criteria. "
+                            "Every evidence field for passed=true must be a verbatim "
+                            "contiguous excerpt of candidate; otherwise set passed=false."
+                        ),
+                    }
+                    continue
+                raise
 
-        satisfied = tuple(c for c in task.acceptance_criteria if results[c][0])
-        missing = tuple(c for c in task.acceptance_criteria if not results[c][0])
-        evidence = tuple(
-            CriterionEvidence(c, results[c][1]) for c in task.acceptance_criteria if results[c][0]
-        )
-        return Evaluation(not missing, satisfied, missing, self.name, evidence)
+            if invalid_quote_criteria and "citation_retry" not in payload:
+                payload["citation_retry"] = {
+                    "invalid_quote_criteria": invalid_quote_criteria,
+                    "required_action": (
+                        "Prior evidence was not copied verbatim from candidate. "
+                        "For every passed=true criterion, copy a short contiguous "
+                        "supporting excerpt EXACTLY from candidate, with no added "
+                        "commentary or invented words. If no supporting excerpt "
+                        "exists, set passed=false."
+                    ),
+                }
+                continue
+
+            satisfied = tuple(c for c in task.acceptance_criteria if results[c][0])
+            missing = tuple(c for c in task.acceptance_criteria if not results[c][0])
+            evidence = tuple(
+                CriterionEvidence(c, results[c][1])
+                for c in task.acceptance_criteria if results[c][0]
+            )
+            return Evaluation(not missing, satisfied, missing, self.name, evidence)
+        raise EvaluationError("LLM evaluator exceeded the bounded correction limit")

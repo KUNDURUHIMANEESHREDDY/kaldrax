@@ -598,3 +598,71 @@ def test_orchestrate_full_verification_preflights_docker_before_provider_clients
         cli._orchestrate(args)
 
     assert [event[0] for event in events] == ["workspace", "clean-checkout", "sandbox", "preflight"]
+
+
+
+def test_team_provider_configuration_supports_native_local_ollama_without_api_key(monkeypatch):
+    from kaldrax.budgets import RunBudget
+    from kaldrax.cli import _client, _require_provider
+    from kaldrax.ollama import LocalOllamaClient
+
+    monkeypatch.setenv("KALDRAX_PROVIDER", "ollama")
+    monkeypatch.delenv("KALDRAX_API_KEY", raising=False)
+    models = {
+        "KALDRAX_PLANNER_MODEL": "planner-local",
+        "KALDRAX_MODEL": "builder-local",
+        "KALDRAX_REVIEWER_MODEL": "reviewer-local",
+        "KALDRAX_EVALUATOR_MODEL": "evaluator-local",
+    }
+    for key, value in models.items():
+        monkeypatch.setenv(key, value)
+    api_key, builder, evaluator = _require_provider()
+    assert api_key == ""
+    assert (builder, evaluator) == ("builder-local", "evaluator-local")
+
+    budget = RunBudget(max_calls=10)
+    clients = {model: _client(model, budget) for model in models.values()}
+    assert all(isinstance(client, LocalOllamaClient) for client in clients.values())
+    assert all(client.budget is budget for client in clients.values())
+    assert clients["planner-local"].response_schema is None
+    assert clients["builder-local"].response_schema["required"] == ["summary", "edits"]
+    assert clients["reviewer-local"].response_schema["required"] == ["approved", "findings", "summary"]
+    assert clients["evaluator-local"].response_schema["required"] == ["criteria"]
+
+
+def test_team_provider_rejects_non_loopback_native_ollama(monkeypatch):
+    from kaldrax.budgets import RunBudget
+    from kaldrax.cli import _client
+
+    monkeypatch.setenv("KALDRAX_PROVIDER", "ollama")
+    monkeypatch.setenv("KALDRAX_MODEL", "local")
+    monkeypatch.setenv("KALDRAX_OLLAMA_URL", "http://192.168.1.25:11434")
+    with pytest.raises(ValueError, match="loopback"):
+        _client("local", RunBudget())
+
+
+def test_unknown_cli_provider_fails_closed_even_with_credentials(monkeypatch):
+    from kaldrax.budgets import RunBudget
+    from kaldrax.cli import _client
+
+    monkeypatch.setenv("KALDRAX_PROVIDER", "unsupported-provider")
+    monkeypatch.setenv("KALDRAX_API_KEY", "test-secret")
+    with pytest.raises(ValueError, match="KALDRAX_PROVIDER"):
+        _client("model", RunBudget())
+
+
+
+def test_team_file_scope_requires_workspace(monkeypatch):
+    monkeypatch.setenv("KALDRAX_PROVIDER", "ollama")
+    monkeypatch.delenv("KALDRAX_API_KEY", raising=False)
+    monkeypatch.setenv("KALDRAX_MODEL", "builder")
+    monkeypatch.setenv("KALDRAX_EVALUATOR_MODEL", "judge")
+    monkeypatch.setenv("KALDRAX_PLANNER_MODEL", "planner")
+    monkeypatch.setenv("KALDRAX_REVIEWER_MODEL", "reviewer")
+    monkeypatch.setattr("sys.argv", [
+        "kaldrax", "team", "--objective", "Fix source", "--criterion", "tests pass",
+        "--file-scope", "src/parser.py",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2

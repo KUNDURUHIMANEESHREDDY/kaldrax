@@ -396,3 +396,26 @@ def test_full_repository_staging_rejects_tracked_symlinks(tmp_path):
         with workspace.staged_patch(snapshot, PATCH):
             pass
 
+
+
+
+def test_snapshot_prioritizes_explicit_task_scope_even_in_unfamiliar_package(tmp_path, monkeypatch):
+    workspace = init_repo(tmp_path / "repo", {
+        "tests/test_large.py": "#" + "a" * 1150 + "\n",
+        "toolz/recipes.py": "def countby(seq):\n    return {}\n",
+    })
+    monkeypatch.setattr(RepositoryWorkspace, "MAX_TOTAL_BYTES", 1155)
+    default = workspace.capture()
+    assert "toolz/recipes.py" not in {f.path for f in default.files}
+    scoped = workspace.capture(preferred_paths=("toolz/recipes.py",))
+    assert "toolz/recipes.py" in {f.path for f in scoped.files}
+    assert scoped.files[0].path == "toolz/recipes.py"
+
+
+def test_snapshot_rejects_existing_scoped_source_that_cannot_fit(tmp_path, monkeypatch):
+    workspace = init_repo(tmp_path / "repo", {
+        "src/large.py": "def big():\n    return '" + "a" * 500 + "'\n",
+    })
+    monkeypatch.setattr(RepositoryWorkspace, "MAX_TOTAL_BYTES", 100)
+    with pytest.raises(WorkspaceError, match="task file_scope includes existing paths"):
+        workspace.capture(preferred_paths=("src/large.py",))

@@ -20,6 +20,7 @@ from .engine import RecursiveEngine
 from .evaluation import CriteriaEvaluator, LLMEvaluator
 from .execution import ExampleExecutor, LLMExecutor
 from .llm import OpenAICompatibleClient
+from .ollama import LocalOllamaClient
 from .memory import MemoryReviewConflict, SQLiteMemoryStore
 from .memory_benchmarks import run_retrieval_benchmark
 from .memory_benchmark_comparison import run_retrieval_comparison
@@ -56,7 +57,7 @@ from .orchestration import (
     TaskGraphScheduler,
     TaskState,
 )
-from .live_validation import run_live_validation
+from .live_validation import _LOCAL_ROLE_SCHEMAS, run_live_validation
 
 
 def _data_directory() -> Path:
@@ -149,7 +150,35 @@ def _budget_from_env() -> RunBudget:
     )
 
 
-def _client(model: str, budget: RunBudget) -> OpenAICompatibleClient:
+def _provider_mode() -> str:
+    mode = os.getenv("KALDRAX_PROVIDER", "openai").strip().lower()
+    if mode not in {"openai", "ollama"}:
+        raise ValueError("KALDRAX_PROVIDER must be 'openai' or 'ollama'")
+    return mode
+
+
+def _client(model: str, budget: RunBudget) -> OpenAICompatibleClient | LocalOllamaClient:
+    if _provider_mode() == "ollama":
+        # The four model identifiers are required to differ in team/orchestrate.
+        # Reuse the strict native JSON schemas for each role as in validate-live.
+        role_env = {
+            "builder": "KALDRAX_MODEL",
+            "reviewer": "KALDRAX_REVIEWER_MODEL",
+            "evaluator": "KALDRAX_EVALUATOR_MODEL",
+        }
+        role = next(
+            (name for name, variable in role_env.items()
+             if os.getenv(variable, "").strip().casefold() == model.casefold()),
+            None,
+        )
+        return LocalOllamaClient(
+            model=model,
+            base_url=os.getenv("KALDRAX_OLLAMA_URL", "http://127.0.0.1:11434"),
+            timeout=float(os.getenv("KALDRAX_TIMEOUT_SECONDS", "60")),
+            max_tokens=int(os.getenv("KALDRAX_MAX_TOKENS", "2048")),
+            response_schema=_LOCAL_ROLE_SCHEMAS.get(role),
+            budget=budget,
+        )
     return OpenAICompatibleClient(
         api_key=os.getenv("KALDRAX_API_KEY", ""),
         model=model,
@@ -196,7 +225,7 @@ def _require_provider() -> tuple[str, str, str]:
     api_key = os.getenv("KALDRAX_API_KEY", "")
     executor_model = os.getenv("KALDRAX_MODEL", "")
     evaluator_model = os.getenv("KALDRAX_EVALUATOR_MODEL", "")
-    if not api_key:
+    if _provider_mode() == "openai" and not api_key:
         raise ValueError("KALDRAX_API_KEY is required")
     if not executor_model:
         raise ValueError("KALDRAX_MODEL is required")
@@ -293,6 +322,8 @@ def _team(args: argparse.Namespace) -> int:
         raise ValueError("planner, builder, reviewer, and evaluator model identifiers must all differ")
     if args.apply and args.workspace is None:
         raise ValueError("--apply requires --workspace; the existing prose-only team workflow cannot modify files")
+    if getattr(args, "file_scope", None) and args.workspace is None:
+        raise ValueError("--file-scope requires --workspace for repository-backed verification")
     budget = _budget_from_env()
     task = Task(args.objective, tuple(args.criterion), project_id=args.project)
     if args.workspace is not None:
@@ -323,6 +354,7 @@ def _team(args: argparse.Namespace) -> int:
             artifact_dir=args.artifacts,
             progress_sink=_progress_sink(args.progress_jsonl),
             cancel_file=args.cancel_file,
+            allowed_paths=tuple(args.file_scope) if getattr(args, "file_scope", None) else None,
         ).run(task, apply_changes=args.apply)
         payload = report.to_dict()
         print(json.dumps(payload, indent=2))
@@ -446,10 +478,9 @@ def _orchestrate(args: argparse.Namespace) -> int:
     reviewer_model = os.getenv("KALDRAX_REVIEWER_MODEL", "").strip()
     evaluator_model = os.getenv("KALDRAX_EVALUATOR_MODEL", "").strip()
     models = (planner_model, builder_model, reviewer_model, evaluator_model)
-    if not api_key or any(not model for model in models):
+    if (_provider_mode() == "openai" and not api_key) or any(not model for model in models):
         raise ValueError(
-            "orchestrate requires KALDRAX_API_KEY, KALDRAX_PLANNER_MODEL, "
-            "KALDRAX_MODEL, KALDRAX_REVIEWER_MODEL, and KALDRAX_EVALUATOR_MODEL"
+            "orchestrate requires all four role models and an API key for hosted providers"
         )
     if len({model.casefold() for model in models}) != 4:
         raise ValueError("planner, builder, reviewer, and evaluator model identifiers must all differ")
@@ -1263,6 +1294,7 @@ def main() -> int:
     team.add_argument("--artifacts", type=Path, default=_state_path("runs"))
     team.add_argument("--memory-db", type=Path, default=None)
     team.add_argument("--workspace", type=Path, default=None, help="Git repository root for real file changes")
+    team.add_argument("--file-scope", action="append", default=None, help="exact allowed repository path; repeat for additional files")
     team.add_argument("--apply", action="store_true", help="apply the patch to the clean checkout after all checks pass")
     team.add_argument(
         "--verify-module", choices=("unittest", "pytest", "compileall", "full"),

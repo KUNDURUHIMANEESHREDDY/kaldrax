@@ -97,3 +97,52 @@ def test_native_ollama_accepts_role_json_schema():
     assert client.complete(system_prompt="json", user_prompt="go") == '{"ok":true}'
     assert seen["format"] == schema
     assert seen["think"] is False
+
+
+def test_native_ollama_uses_graph_schema_only_for_decomposer_prompts():
+    from kaldrax.ollama import TASK_GRAPH_SCHEMA
+    seen = []
+
+    def opener(req, timeout):
+        message = json.loads(req.data)
+        seen.append(message)
+        if "format" in message:
+            return FakeResponse({"message": {"content": '{"tasks":[]}'}})
+        return FakeResponse({"message": {"content": "Review the source and tests."}})
+
+    client = LocalOllamaClient(model="planner", opener=opener)
+    assert client.complete(
+        system_prompt="You are KALDRAX's repository planning agent.",
+        user_prompt="Plan.",
+    ) == "Review the source and tests."
+    assert client.complete(
+        system_prompt="You are KALDRAX's dependency-aware task decomposition planner.",
+        user_prompt="Decompose.",
+    ) == '{"tasks":[]}'
+    assert "format" not in seen[0]
+    assert seen[1]["format"] == TASK_GRAPH_SCHEMA
+
+
+
+def test_local_builder_schema_is_not_forced_on_orchestration_worker_prose():
+    from kaldrax.live_validation import _LOCAL_ROLE_SCHEMAS
+    seen = []
+
+    def opener(req, timeout):
+        seen.append(json.loads(req.data))
+        return FakeResponse({"message": {"content": "work completed"}})
+
+    client = LocalOllamaClient(
+        model="builder", response_schema=_LOCAL_ROLE_SCHEMAS["builder"], opener=opener,
+    )
+    assert client.complete(
+        system_prompt="You are a focused KALDRAX implementation worker.",
+        user_prompt="Produce a task result.",
+    ) == "work completed"
+    assert "format" not in seen[-1]
+
+    client.complete(
+        system_prompt="You are KALDRAX's repository implementation agent.",
+        user_prompt="Produce a structured source edit.",
+    )
+    assert seen[-1]["format"] == _LOCAL_ROLE_SCHEMAS["builder"]

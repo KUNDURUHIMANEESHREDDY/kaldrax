@@ -469,7 +469,9 @@ def test_repository_team_accepts_structured_edits_only_after_acceptance_gates(tm
                     "path": "csv_reader.py",
                     "old": '    return [line.split(",") for line in source.splitlines() if line.strip()]',
                     "new": (
-                        '    rows = __import__("csv").reader(__import__("io").StringIO(source))\n'
+                        '    import csv\n'
+                        '    import io\n'
+                        '    rows = csv.reader(io.StringIO(source))\n'
                         '    return [row for row in rows if row and any(field.strip() for field in row)]'
                     ),
                 }],
@@ -479,7 +481,7 @@ def test_repository_team_accepts_structured_edits_only_after_acceptance_gates(tm
     report = coordinator.run(task, apply_changes=True)
     assert report.status is RunStatus.PASSED
     assert report.applied is True
-    assert 'rows = __import__("csv").reader' in (root / "csv_reader.py").read_text(encoding="utf-8")
+    assert "rows = csv.reader" in (root / "csv_reader.py").read_text(encoding="utf-8")
 
 
 def test_structured_edits_match_lf_model_text_against_crlf_snapshot(tmp_path):
@@ -554,3 +556,46 @@ def test_failed_sandbox_stderr_reaches_next_builder_as_untrusted_diagnostic(tmp_
     assert any("Untrusted sandbox diagnostic" in item for item in second_feedback)
     assert any("ImportError: cannot import name" in item for item in second_feedback)
     assert 'line.split(",")' in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+
+def test_repository_acceptance_evaluator_cannot_quote_unverified_objective_or_summary(tmp_path):
+    root = tmp_path / "grounded-evidence"
+    init_csv_repo(root)
+    coordinator, task = make_coordinator(root, SuccessfulSandbox())
+
+    class EvidenceInspector:
+        def evaluate(self, task, candidate):
+            assert "Objective: " not in candidate
+            assert "Summary: " not in candidate
+            assert "Patch:\n" in candidate
+            assert "+    return [row for row" in candidate
+            assert "Sandbox verification exit code: 0" in candidate
+            return CriteriaEvaluator().evaluate(task, candidate)
+
+    coordinator.evaluator = EvidenceInspector()
+    report = coordinator.run(task, apply_changes=False)
+    assert report.status is RunStatus.PASSED
+
+
+
+def test_structured_python_edits_cannot_silently_remove_other_public_functions(tmp_path):
+    root = tmp_path / "preserve-declarations"
+    init_csv_repo(root)
+    target = root / "csv_reader.py"
+    target.write_text(
+        target.read_text(encoding="utf-8")
+        + "\ndef preserved_public_function():\n    return 42\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git","-C",str(root),"add","csv_reader.py"], check=True)
+    subprocess.run(["git","-C",str(root),"commit","-qm","add public function"], check=True)
+    snapshot = RepositoryWorkspace(root).capture()
+    response = json.dumps({
+        "summary": "Accidentally deleted an unrelated function.",
+        "edits": [{"path": "csv_reader.py",
+                   "old": "def preserved_public_function():\n    return 42\n",
+                   "new": "# function was deleted\n"}],
+    })
+    with pytest.raises(WorkspaceError, match="removed existing Python declarations"):
+        RepositoryTeamCoordinator._parse_builder_output(response, snapshot)

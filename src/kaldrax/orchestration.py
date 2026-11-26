@@ -235,15 +235,19 @@ class TaskDecomposer:
                 "new_paths_may_be_proposed_when_needed": True,
                 "do_not_touch_private_runtime_or_git_paths": True,
             },
-            "response_schema": {
-                "tasks": [{
-                    "id": "stable-kebab-or-snake-id",
-                    "phase": "configuration | security | data | api | integration | tests",
-                    "description": "specific implementation task",
-                    "file_scope": ["relative/repository/path.py"],
-                    "depends_on": ["task-id"],
-                    "acceptance_criteria": ["verifiable result"],
-                }],
+            "task_output_contract": {
+                "top_level": "JSON object with tasks array",
+                "required_fields_per_task": [
+                    "id", "description", "phase", "depends_on",
+                    "acceptance_criteria", "file_scope",
+                ],
+                "id_rule": "Use a real unique task ID based on this objective, not a placeholder",
+                "dependency_rule": "Use only IDs that actually occur in tasks; otherwise use []",
+                "scope_rule": (
+                    "Use actual exact paths from repository_context when provided; "
+                    "otherwise use []"
+                ),
+                "single_task_rule": "For one straightforward objective, return one task",
             },
         }, ensure_ascii=False)
         raw = self.planner.complete(
@@ -260,7 +264,32 @@ class TaskDecomposer:
             ),
             user_prompt=prompt,
         )
-        return self._parse_graph_response(raw, objective, repository_context)
+        try:
+            return self._parse_graph_response(raw, objective, repository_context)
+        except TaskGraphError as exc:
+            # One bounded repair round for invalid task IDs, dependencies, or
+            # file scopes; the strict parser still owns final acceptance.
+            correction = {
+                "original_request": json.loads(prompt),
+                "prior_graph_error": str(exc)[:350],
+                "required_correction": (
+                    "Return a corrected JSON object with a tasks array. "
+                    "Give each task an actual unique ID derived from the objective. "
+                    "Every depends_on entry must reference another real ID in that "
+                    "same array, or use [] if independent. Use real file paths if a "
+                    "repository is supplied; otherwise file_scope must be []. "
+                    "Never copy placeholder values or claim work is completed."
+                ),
+            }
+            retry = self.planner.complete(
+                system_prompt=(
+                    "You are KALDRAX's dependency-aware task decomposition planner. "
+                    "The previous graph failed strict validation; make one correction. "
+                    "Return only JSON with concrete task IDs and valid dependencies."
+                ),
+                user_prompt=json.dumps(correction, ensure_ascii=False),
+            )
+            return self._parse_graph_response(retry, objective, repository_context)
 
     @staticmethod
     def _parse_graph_response(

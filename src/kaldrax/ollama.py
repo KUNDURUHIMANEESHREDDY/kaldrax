@@ -11,6 +11,33 @@ from .llm import ChatCompletion, ChatUsage, LLMProviderError
 
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
+# Constrain only graph-planning prompts. Ordinary engineering planning remains
+# free-form prose and should not be forced into a graph object.
+TASK_GRAPH_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "phase": {"type": "string"},
+                    "depends_on": {"type": "array", "items": {"type": "string"}},
+                    "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                    "file_scope": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": [
+                    "id", "description", "phase", "depends_on",
+                    "acceptance_criteria", "file_scope",
+                ],
+            },
+        },
+    },
+    "required": ["tasks"],
+}
+
 
 class LocalOllamaClient:
     """No credential or remote transport is permitted for this local provider."""
@@ -75,8 +102,24 @@ class LocalOllamaClient:
             "stream": False,
             "options": {"num_predict": tokens},
         }
-        if self.response_schema is not None:
-            message["format"] = self.response_schema
+        schema = self.response_schema
+        if schema is not None:
+            properties = schema.get("properties", {})
+            # A model may serve several agent roles. Do not force repository
+            # patch JSON on graph workers, prose planners, or unrelated callers.
+            if "edits" in properties and "repository implementation agent" not in system_prompt:
+                schema = None
+            elif "approved" in properties and not any(
+                marker in system_prompt
+                for marker in ("independent repository reviewer", "independent final reviewer")
+            ):
+                schema = None
+            elif "criteria" in properties and "independent acceptance evaluator" not in system_prompt:
+                schema = None
+        if schema is None and "dependency-aware task decomposition planner" in system_prompt:
+            schema = TASK_GRAPH_SCHEMA
+        if schema is not None:
+            message["format"] = schema
         payload = json.dumps(message).encode("utf-8")
         request = Request(
             self.base_url + "/api/chat",

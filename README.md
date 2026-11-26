@@ -263,6 +263,14 @@ $env:KALDRAX_LIVE_MAX_CYCLES = "3"
 
 The local provider sends no API key and refuses non-loopback URLs. Do not configure `KALDRAX_PROVIDER=ollama` when pointing at a hosted server. The default hosted OpenAI-compatible integration still requires HTTPS and API credentials. The validator uses a disposable Git fixture and never applies its patch to a real user repository.
 
+The **same local provider settings** also work in the regular `kaldrax team` and `kaldrax orchestrate` commands. For example, after choosing a **clean Git working copy that you control**, run a read-only acceptance dry run with:
+
+```powershell
+.\.venv\Scripts\kaldrax.exe team --workspace C:\path\to\clean\repo --file-scope src/parser.py --objective "Fix the failing parser" --criterion "The parser handles quoted fields." --criterion "The Docker verification output reports passing tests." --max-cycles 3
+```
+
+Omit `--apply` for a dry run; add it only if you intentionally want the independently accepted patch applied to that checkout. `orchestrate` accepts the same local provider environment variables, but its task decomposition, checkpointing, and per-task acceptance still need separate end-to-end validation. Local model outputs are not automatically trustworthy; the expected tests and approvals must pass.
+
 
 ### Docker sandbox for Python candidates
 

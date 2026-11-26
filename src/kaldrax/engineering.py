@@ -180,6 +180,11 @@ class RepositoryTeamCoordinator:
             changed = current.replace(old, new, 1)
             if changed == current:
                 raise WorkspaceError("structured edit must actually modify source")
+            if len(current) > 500 and len(old) >= 0.75 * len(current):
+                raise WorkspaceError(
+                    "structured edit spans most of a large file; replace only the exact "
+                    "affected lines and preserve unrelated functions"
+                )
             if not current.endswith("\n"):
                 raise WorkspaceError("structured edits require newline-terminated source files")
             # Preserve the original file's final-newline convention. Models often
@@ -198,6 +203,31 @@ class RepositoryTeamCoordinator:
                             changed = cleaned
                     except (SyntaxError, ValueError, TypeError):
                         pass
+            if path.endswith(".py"):
+                try:
+                    before_nodes = ast.parse(original[path]).body
+                    after_nodes = ast.parse(changed).body
+                except SyntaxError:
+                    # Syntax errors are still rejected by sandbox compilation/tests.
+                    pass
+                else:
+                    declaration_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                    before_names = {
+                        item.name for item in before_nodes
+                        if isinstance(item, declaration_types)
+                    }
+                    after_names = {
+                        item.name for item in after_nodes
+                        if isinstance(item, declaration_types)
+                    }
+                    removed_names = sorted(before_names - after_names)
+                    if removed_names:
+                        raise WorkspaceError(
+                            "structured edit removed existing Python declarations: "
+                            + ", ".join(removed_names[:6])
+                            + "; preserve unrelated definitions, or use a reviewed "
+                            "unified diff for an intentional deletion"
+                        )
             updated[path] = changed
         fragments: list[str] = []
         for path, current in sorted(updated.items()):
@@ -234,6 +264,73 @@ class RepositoryTeamCoordinator:
             return False, ["Reviewer response exceeded the size limits."], ""
         return approved, findings, summary
 
+    def _focused_model_context(
+        self, snapshot: WorkspaceSnapshot, intelligence: dict[str, Any],
+    ) -> tuple[dict[str, object], dict[str, Any]]:
+        """Limit model prompts without omitting any explicitly editable source."""
+        if not self.allowed_paths:
+            return snapshot.to_prompt(), intelligence
+
+        scope = set(self.allowed_paths)
+        candidates = [
+            file.path for file in snapshot.files
+            if file.path.startswith(("tests/", "test/", "__tests__/"))
+            and file.path.endswith((".py", ".js", ".ts"))
+        ]
+        stems = {Path(path).stem for path in scope}
+        related = [
+            path for path in candidates
+            if any(stem in path for stem in stems)
+        ]
+        tests = (related or candidates)[:4]
+        included = scope | set(tests)
+        files = [
+            {"path": file.path, "content": file.content}
+            for file in snapshot.files if file.path in included
+        ]
+        if sum(len(file["content"]) for file in files) > 18_000:
+            raise WorkspaceError(
+                "explicit task source and selected tests exceed the local model "
+                "context limit; narrow the file scope before proceeding"
+            )
+        focused = snapshot.to_manifest()
+        focused["files"] = files
+        focused["model_context_notice"] = (
+            "Only explicit task-scope files and selected tests are shown here. "
+            "Other repository files are not supplied as source text."
+        )
+
+        details = intelligence.copy()
+        details["files"] = [
+            row for row in intelligence.get("files", [])
+            if row.get("path") in included
+        ][:30]
+        details["dependencies"] = [
+            row for row in intelligence.get("dependencies", [])
+            if row.get("source") in included or row.get("target") in included
+        ][:40]
+        details["entry_points"] = [
+            row for row in intelligence.get("entry_points", [])
+            if row.get("path") in included
+        ][:15]
+        details["test_files"] = tests
+        details["circular_dependencies"] = []
+        details["affected_components"] = {
+            path: values[:20] for path, values
+            in intelligence.get("affected_components", {}).items()
+            if path in scope
+        }
+        details["relevant_tests"] = {
+            path: values[:20] for path, values
+            in intelligence.get("relevant_tests", {}).items()
+            if path in scope
+        }
+        details["model_context_notice"] = (
+            "Structural map narrowed to task scope and selected tests; "
+            "no claims are made about omitted components."
+        )
+        return focused, details
+
     def _finish(self, report: RepositoryTeamReport) -> RepositoryTeamReport:
         if self.budget is not None:
             report.budget = self.budget.snapshot().to_dict()
@@ -246,7 +343,7 @@ class RepositoryTeamCoordinator:
 
     def run(self, task: Task, *, apply_changes: bool = False) -> RepositoryTeamReport:
         # Capture first: every cycle is based on one immutable, clean Git revision.
-        snapshot = self.workspace.capture()
+        snapshot = self.workspace.capture(preferred_paths=self.allowed_paths)
         report = RepositoryTeamReport(
             run_id=str(uuid4()), project_id=task.project_id, objective=task.objective,
             status=RunStatus.FAILED, base_commit=snapshot.head,
@@ -264,12 +361,19 @@ class RepositoryTeamCoordinator:
                 "warnings": [f"Repository analysis unavailable: {type(exc).__name__}"],
             }
             report.events.append(f"repository_intelligence_error:{type(exc).__name__}")
+        try:
+            model_workspace, model_intelligence = self._focused_model_context(
+                snapshot, report.repository_intelligence,
+            )
+        except WorkspaceError as exc:
+            report.events.append(f"model_context_error:{str(exc)[:180]}")
+            return self._finish(report)
         self._progress("repository_team_run_started", "Repository snapshot and architecture map captured; planning started.", base_commit=snapshot.head)
         plan_input = json.dumps({
             "objective": task.objective,
             "acceptance_criteria": list(task.acceptance_criteria),
             "workspace_manifest": snapshot.to_manifest(),
-            "repository_intelligence": report.repository_intelligence,
+            "repository_intelligence": model_intelligence,
         }, ensure_ascii=False, indent=2)
         try:
             report.plan = self.planner.complete(
@@ -304,8 +408,8 @@ class RepositoryTeamCoordinator:
                 "objective": task.objective,
                 "acceptance_criteria": list(task.acceptance_criteria),
                 "plan": report.plan,
-                "workspace": snapshot.to_prompt(),
-                "repository_intelligence": report.repository_intelligence,
+                "workspace": model_workspace,
+                "repository_intelligence": model_intelligence,
                 "allowed_paths": list(self.allowed_paths) if self.allowed_paths is not None else None,
                 "cycle": cycle,
                 "previous_patch": previous_patch,
@@ -469,10 +573,11 @@ class RepositoryTeamCoordinator:
             if self._stop_if_cancelled(report):
                 return self._finish(report)
 
+            # The acceptance judge must cite observed changes and test results,
+            # not quote the user's objective or an agent's unverified summary.
             evidence = (
-                f"Objective: {task.objective}\nSummary: {summary}\n"
+                f"Verified changed repository paths: {json.dumps(list(changed))}\n"
                 f"Allowed repository paths: {json.dumps(self.allowed_paths)}\n"
-                f"Changed repository paths: {json.dumps(list(changed))}\n"
                 f"Patch file-scope validation: passed\nPatch:\n{patch[:self.MAX_REVIEW_OUTPUT]}\n"
                 f"Repository impact: {json.dumps({key: report.repository_intelligence.get(key, {}) for key in ('affected_components', 'relevant_tests', 'warnings')}, ensure_ascii=False)[:self.MAX_REVIEW_OUTPUT]}\n"
                 f"Sandbox verification module: {self.verify_module}\n"

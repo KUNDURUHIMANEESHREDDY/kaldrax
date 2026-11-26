@@ -1148,3 +1148,38 @@ def test_replan_rejects_blind_retry_of_non_retryable_failed_task():
                 "repair_instruction": "Change the implementation instead of retrying unchanged code.",
             }],
         )
+
+
+
+def test_decomposer_repairs_invalid_placeholder_dependencies_once():
+    class SequencePlanner:
+        def __init__(self):
+            self.prompts = []
+
+        def complete(self, *, system_prompt, user_prompt):
+            self.prompts.append(json.loads(user_prompt))
+            if len(self.prompts) == 1:
+                return json.dumps({"tasks": [{
+                    "id": "stable-kebab-or-snake-id",
+                    "description": "Set up a task",
+                    "depends_on": ["task-id"],
+                    "acceptance_criteria": ["task works"],
+                    "file_scope": [],
+                }]})
+            return json.dumps({"tasks": [{
+                "id": "test-csv-parser",
+                "description": "Check quoted comma and blank-row behavior",
+                "depends_on": [],
+                "acceptance_criteria": ["quoted commas", "blank rows"],
+                "file_scope": [],
+            }]})
+
+    planner = SequencePlanner()
+    graph = TaskDecomposer(planner).decompose(
+        "Write a CSV parser validation plan", ("quoted commas", "blank rows"),
+    )
+    assert len(graph.tasks) == 1
+    assert graph.tasks[0].id == "test-csv-parser"
+    assert graph.tasks[0].depends_on == ()
+    assert len(planner.prompts) == 2
+    assert "prior_graph_error" in planner.prompts[1]

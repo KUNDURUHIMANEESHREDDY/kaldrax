@@ -67,3 +67,100 @@ def test_llm_evaluator_rejects_malformed_or_incomplete_contracts(payload):
     task = Task("Check", ("a",))
     with pytest.raises(EvaluationError):
         LLMEvaluator(FakeChatClient(payload)).evaluate(task, "a")
+
+
+
+def test_llm_evaluator_retries_only_for_nonverbatim_supporting_quotes():
+    task = Task("Fix parser", ("Docker ran 2 tests",))
+    candidate = "Sandbox stderr:\nRan 2 tests in 0.000s\nOK\n"
+
+    class CorrectingClient:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, *, system_prompt, user_prompt):
+            payload = json.loads(user_prompt)
+            self.calls.append(payload)
+            evidence = (
+                "The sandbox reported it ran two tests successfully."
+                if len(self.calls) == 1 else "Ran 2 tests in 0.000s"
+            )
+            return json.dumps({
+                "criteria": [{"criterion": task.acceptance_criteria[0],
+                              "passed": True, "evidence": evidence}],
+            })
+
+    client = CorrectingClient()
+    result = LLMEvaluator(client).evaluate(task, candidate)
+    assert result.passed
+    assert result.evidence[0].quote in candidate
+    assert len(client.calls) == 2
+    assert client.calls[1]["citation_retry"]["invalid_quote_criteria"] == ["Docker ran 2 tests"]
+
+
+def test_llm_evaluator_never_accepts_paraphrases_after_retry():
+    task = Task("Check", ("a reviewed task",))
+    candidate = "No reviewed result is present."
+
+    class ParaphrasingClient:
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, *, system_prompt, user_prompt):
+            self.calls += 1
+            return json.dumps({
+                "criteria": [{"criterion": "a reviewed task", "passed": True,
+                              "evidence": "The task was reviewed."}],
+            })
+
+    client = ParaphrasingClient()
+    result = LLMEvaluator(client).evaluate(task, candidate)
+    assert result.passed is False
+    assert result.satisfied == ()
+    assert result.missing == task.acceptance_criteria
+    assert result.evidence == ()
+    assert client.calls == 2
+
+
+
+def test_llm_evaluator_repairs_duplicate_criterion_schema_once():
+    task = Task("Test parser", ("quoted commas", "blank rows"))
+    candidate = "Quoted commas are included.\nBlank rows are ignored.\n"
+
+    class DuplicateThenCorrect:
+        def __init__(self):
+            self.calls = []
+
+        def complete(self, *, system_prompt, user_prompt):
+            self.calls.append(json.loads(user_prompt))
+            rows = [
+                {"criterion": "quoted commas", "passed": True, "evidence": "Quoted commas"},
+                {"criterion": "blank rows", "passed": True, "evidence": "Blank rows"},
+            ]
+            if len(self.calls) == 1:
+                rows.append(rows[-1].copy())
+            return json.dumps({"criteria": rows})
+
+    client = DuplicateThenCorrect()
+    result = LLMEvaluator(client).evaluate(task, candidate)
+    assert result.passed
+    assert len(result.evidence) == 2
+    assert len(client.calls) == 2
+    assert "duplicate criterion" in client.calls[1]["schema_retry"]["prior_validation_error"]
+
+
+def test_llm_evaluator_still_rejects_duplicate_criterion_after_retry():
+    task = Task("Check", ("criterion-one",))
+    class PersistentDuplicate:
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, *, system_prompt, user_prompt):
+            self.calls += 1
+            row = {"criterion": "criterion-one", "passed": True, "evidence": "criterion-one"}
+            return json.dumps({"criteria": [row, row]})
+
+    client = PersistentDuplicate()
+    with pytest.raises(EvaluationError, match="duplicate criterion"):
+        LLMEvaluator(client).evaluate(task, "criterion-one")
+    assert client.calls == 2

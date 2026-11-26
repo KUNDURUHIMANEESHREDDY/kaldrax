@@ -134,7 +134,10 @@ class RepositoryWorkspace:
             raise WorkspaceError("Git returned an invalid repository HEAD")
         return {"root": str(self.root), "head": head}
 
-    def capture(self) -> WorkspaceSnapshot:
+    def capture(self, *, preferred_paths: tuple[str, ...] | None = None) -> WorkspaceSnapshot:
+        # Task-specific paths must not be crowded out by unrelated generated files
+        # in a large repository's bounded context window.
+        preferred = set(self.validate_file_scope(preferred_paths) or ())
         self._assert_clean()
         head = self._git(["rev-parse", "HEAD"]).strip()
         candidates: list[tuple[int, str, Path, bytes]] = []
@@ -187,8 +190,10 @@ class RepositoryWorkspace:
                     omitted.append(relative)
                     continue
                 first = PurePosixPath(relative).parts[0].casefold()
-                file_priority = priority.get(first, 2)
-                if first == "src" and relative.endswith(".py"):
+                file_priority = -1 if relative in preferred else priority.get(first, 2)
+                if relative in preferred:
+                    pass
+                elif first == "src" and relative.endswith(".py"):
                     file_priority = 0
                 elif first == "tests":
                     file_priority = 0
@@ -209,6 +214,16 @@ class RepositoryWorkspace:
                 continue
             files.append(WorkspaceFile(relative, content))
             total += len(raw)
+        captured_paths = {item.path for item in files}
+        omitted_preferred = sorted(
+            path for path in preferred
+            if (self.root / path).exists() and path not in captured_paths
+        )
+        if omitted_preferred:
+            raise WorkspaceError(
+                "task file_scope includes existing paths excluded from the bounded "
+                "source snapshot: " + ", ".join(omitted_preferred[:5])
+            )
         return WorkspaceSnapshot(
             root=self.root, head=head, files=tuple(files),
             omitted_paths=tuple(sorted(set(omitted))), total_bytes=total,
