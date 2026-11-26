@@ -59,7 +59,18 @@ jobs:
         if: matrix.python-version == '3.13'
         env:
           KALDRAX_RUN_DOCKER_INTEGRATION: "1"
-        run: python -m pytest -q tests/test_engineering_integration.py tests/test_live_validation.py
+        run: |
+          mkdir -p artifacts
+          python -m pytest -q tests/test_engineering_integration.py tests/test_live_validation.py \
+            --junitxml=artifacts/docker-engineering-acceptance.xml
+
+      - name: Upload Docker engineering acceptance evidence
+        if: always() && matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaldrax-docker-engineering-${{ github.sha }}
+          path: artifacts/docker-engineering-acceptance.xml
+          if-no-files-found: warn
 
       - name: Compile source and tests
         run: python -m compileall -q src tests

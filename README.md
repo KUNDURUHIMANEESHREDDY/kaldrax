@@ -206,6 +206,21 @@ kaldrax benchmark-evaluator --mode llm --min-accuracy 0.80
 
 The report includes accuracy, precision, recall, F1, confusion counts, and evaluator errors. The bundled set intentionally exposes false positives for statements such as "we did not run unit tests". Passing this small fixture is a regression check, not proof of semantic reliability. Add project-specific adversarial cases before depending on the evaluator for high-impact work.
 
+### End-to-end Docker acceptance without provider credentials
+
+The repository integration tests use **scripted agent responses** but real Git patch staging, Docker execution, reviewer/evaluator gates, and disposable worktrees. They verify a successful patch, recovery after a failing patch, a reviewer veto, and an independent evaluator veto. No hosted provider is called, and no real user repository is modified. These results **do not prove live model autonomy**.
+
+Start Docker and ensure the `python:3.13-slim` image is available, then run from the repository checkout:
+
+```powershell
+docker pull python:3.13-slim
+$env:KALDRAX_RUN_DOCKER_INTEGRATION = "1"
+python -m pytest -q tests/test_engineering_integration.py
+Remove-Item Env:KALDRAX_RUN_DOCKER_INTEGRATION
+```
+
+On Windows, use `.\.venv\Scripts\python.exe` instead of `python` if KALDRAX is installed in a project virtual environment. The regular test suite skips Docker integration unless this flag is set; GitHub CI explicitly enables it for the Python 3.13 job.
+
 ### Live provider validation
 
 The small provider connectivity check remains available:
