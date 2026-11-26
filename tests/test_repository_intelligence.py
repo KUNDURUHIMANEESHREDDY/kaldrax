@@ -186,3 +186,36 @@ def test_changed_paths_are_normalized_and_unsafe_paths_are_ignored(tmp_path):
     assert report.changed_paths == ["src/app.py"]
     assert report.affected_components["src/app.py"] == ["src/app.py"]
     assert any("unsafe changed path" in warning for warning in report.warnings)
+
+
+def test_large_repository_scan_stops_at_file_cap_without_claiming_full_coverage(tmp_path, monkeypatch):
+    root = init_repo(tmp_path / "bounded-repo", {
+        "src/a.py": "def a(): return 1\n",
+        "src/b.py": "def b(): return 2\n",
+        "src/c.py": "def c(): return 3\n",
+        "src/d.py": "def d(): return 4\n",
+    })
+    monkeypatch.setattr(RepositoryIntelligenceAnalyzer, "MAX_FILES", 2)
+    report = RepositoryIntelligenceAnalyzer(root).analyze()
+
+    assert report.scanned_files == 2
+    assert [item["path"] for item in report.files] == ["src/a.py", "src/b.py"]
+    assert all("src/d.py" != item["path"] for item in report.files)
+    assert any("scan truncated at 2 files" in warning.lower() for warning in report.warnings)
+    assert any("not inspected or counted" in warning for warning in report.warnings)
+
+
+def test_bounded_scan_prioritizes_source_and_tests_over_archives(tmp_path, monkeypatch):
+    root = init_repo(tmp_path / "realistic-repo", {
+        "artifacts/generated/snapshot.py": "def artifact(): return 'generated'\n",
+        "_legacy/old.py": "def obsolete(): return 0\n",
+        "src/feature.py": "def feature(): return 42\n",
+        "tests/test_feature.py": "from src.feature import feature\n",
+    })
+    monkeypatch.setattr(RepositoryIntelligenceAnalyzer, "MAX_FILES", 2)
+    report = RepositoryIntelligenceAnalyzer(root).analyze()
+    scanned = {item["path"] for item in report.files}
+
+    assert scanned == {"src/feature.py", "tests/test_feature.py"}
+    assert not any(path.startswith("artifacts/") for path in scanned)
+    assert any("scan truncated" in warning.lower() for warning in report.warnings)

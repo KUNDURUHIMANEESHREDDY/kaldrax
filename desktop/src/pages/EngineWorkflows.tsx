@@ -91,8 +91,8 @@ function BenchmarkReviewPanel({
 }) {
   const [review, setReview] = useState<BenchmarkReviewState | null>(null);
   const [activeQueryId, setActiveQueryId] = useState("");
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [note, setNote] = useState("");
+  // Preserve user edits independently for each query instead of resetting them in an effect.
+  const [queryDrafts, setQueryDrafts] = useState<Record<string, { selectedIds: string[]; note: string }>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -111,6 +111,7 @@ function BenchmarkReviewPanel({
         reviewer,
       });
       setReview(result);
+      setQueryDrafts({});
       setActiveQueryId(current => result.queries.some(query => query.id === current)
         ? current : result.queries[0]?.id ?? "");
     } catch (reason) {
@@ -120,14 +121,15 @@ function BenchmarkReviewPanel({
     }
   }, [settings.enginePath, settings.pythonExecutable, reviewer]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void refresh(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [refresh]);
 
   const activeQuery = review?.queries.find(query => query.id === activeQueryId) ?? null;
-  useEffect(() => {
-    if (!activeQuery) return;
-    setSelectedIds(activeQuery.relevant);
-    setNote(activeQuery.review_note ?? "");
-  }, [activeQuery?.id, activeQuery?.status]);
+  const queryDraft = activeQuery ? queryDrafts[activeQuery.id] : undefined;
+  const selectedIds = queryDraft?.selectedIds ?? activeQuery?.relevant ?? [];
+  const note = queryDraft?.note ?? activeQuery?.review_note ?? "";
 
   const update = async (input: {
     action: "query" | "dataset-approval" | "privacy-approval" | "auto-approve-proposals" | "model-review";
@@ -158,6 +160,13 @@ function BenchmarkReviewPanel({
         confirmProviderDataEgress: input.confirmProviderDataEgress,
       });
       setReview(result);
+      if (input.queryId) {
+        setQueryDrafts(current => {
+          const next = { ...current };
+          delete next[input.queryId!];
+          return next;
+        });
+      }
       setNotice(result.export_path
         ? "Validated, immutable benchmark export created: " + result.export_path
         : input.successMessage);
@@ -332,11 +341,18 @@ function BenchmarkReviewPanel({
                   type="checkbox"
                   aria-label={"Mark " + memory.id + " relevant to " + activeQuery.id}
                   checked={selectedIds.includes(memory.id)}
-                  onChange={event => setSelectedIds(current =>
-                    event.target.checked
-                      ? [...current, memory.id]
-                      : current.filter(id => id !== memory.id)
-                  )}
+                  onChange={event => {
+                    const checked = event.target.checked;
+                    setQueryDrafts(current => {
+                      const previous = current[activeQuery.id] ?? {
+                        selectedIds: activeQuery.relevant, note: activeQuery.review_note ?? "",
+                      };
+                      const updated = checked
+                        ? Array.from(new Set([...previous.selectedIds, memory.id]))
+                        : previous.selectedIds.filter(id => id !== memory.id);
+                      return { ...current, [activeQuery.id]: { ...previous, selectedIds: updated } };
+                    });
+                  }}
                 />
               </div>
               <p>{memory.content}</p>
@@ -347,7 +363,16 @@ function BenchmarkReviewPanel({
             </label>)}
           </div>
           <label className="kx-field">Review note (optional)
-            <textarea rows={2} value={note} onChange={event => setNote(event.target.value)} placeholder="Explain why you changed or rejected the proposed relevance labels."/>
+            <textarea rows={2} value={note} onChange={event => {
+              const value = event.target.value;
+              setQueryDrafts(current => ({
+                ...current,
+                [activeQuery.id]: {
+                  selectedIds: current[activeQuery.id]?.selectedIds ?? activeQuery.relevant,
+                  note: value,
+                },
+              }));
+            }} placeholder="Explain why you changed or rejected the proposed relevance labels."/>
           </label>
           {selectedIds.length === 0 && <Alert>A validated relevance judgment must contain at least one memory ID. Use Reject to mark an invalid query proposal; it will block dataset approval until corrected.</Alert>}
           <div className="kx-settings-actions">
@@ -445,7 +470,8 @@ function QualityBenchmarkReviewPanel({
   const [review, setReview] = useState<QualityReviewState | null>(null);
   const [kind, setKind] = useState<"contradiction" | "extraction">("contradiction");
   const [activeCaseId, setActiveCaseId] = useState("");
-  const [draftClaims, setDraftClaims] = useState("[]");
+  // Keep unsaved extraction corrections when switching between dataset cases.
+  const [claimDrafts, setClaimDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -474,14 +500,15 @@ function QualityBenchmarkReviewPanel({
     }
   }, [settings.enginePath, settings.pythonExecutable, reviewer, kind]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void refresh(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [refresh]);
 
   const dataset = review?.[kind] ?? null;
   const activeCase = dataset?.cases.find(item => item.id === activeCaseId) ?? null;
-  useEffect(() => {
-    if (!activeCase || kind !== "extraction") return;
-    setDraftClaims(JSON.stringify(activeCase.expected ?? [], null, 2));
-  }, [activeCase?.id, activeCase?.reviewed, kind]);
+  const claimDraftKey = kind + ":" + (activeCase?.id ?? "");
+  const draftClaims = claimDrafts[claimDraftKey] ?? JSON.stringify(activeCase?.expected ?? [], null, 2);
 
   const update = async (input: {
     action: "case" | "dataset-approval";
@@ -512,6 +539,13 @@ function QualityBenchmarkReviewPanel({
         approval: input.approval,
       });
       setReview(result);
+      if (input.caseId) {
+        setClaimDrafts(current => {
+          const next = { ...current };
+          delete next[input.kind + ":" + input.caseId];
+          return next;
+        });
+      }
       const currentDataset = result[input.kind];
       setNotice(currentDataset.export_path
         ? "Immutable human-reviewed export created: " + currentDataset.export_path
@@ -625,7 +659,10 @@ function QualityBenchmarkReviewPanel({
                 <p><strong>Proposed expected claims</strong></p>
                 <pre className="kx-output">{JSON.stringify(activeCase.proposed_expected, null, 2)}</pre>
                 <label className="kx-field">Reviewed expected claims (JSON)
-                  <textarea rows={9} value={draftClaims} onChange={event => setDraftClaims(event.target.value)} spellCheck={false}/>
+                  <textarea rows={9} value={draftClaims} onChange={event => {
+                    const value = event.target.value;
+                    setClaimDrafts(current => ({ ...current, [claimDraftKey]: value }));
+                  }} spellCheck={false}/>
                 </label>
                 <div className="kx-settings-actions">
                   <button className="kx-button kx-button--quiet" disabled={busy} onClick={() => void update({

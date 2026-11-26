@@ -45,6 +45,7 @@ _EXTRA_EXCLUDED_DIRS = {
     ".idea", ".gradle", ".terraform", ".serverless", ".vercel", ".parcel-cache",
     ".svelte-kit", ".nuxt", ".output", ".angular", "storybook-static",
     "playwright-report", "test-results", "htmlcov", ".coverage",
+    "artifacts", "logs", "screenshots", "recordings", "tmp", "temp",
 }
 _IMPORT_PATTERN = re.compile(
     r"""(?m)^\s*(?:import\s+(?:[^'"\n;]*?\s+from\s+)?|export\s+[^'"\n;]*?\s+from\s+)['"]([^'"]+)['"]"""
@@ -281,7 +282,16 @@ class RepositoryIntelligenceAnalyzer:
         languages: dict[str, str] = {}
         omitted = 0
         total = 0
+        scan_truncated = False
         excluded = RepositoryWorkspace.EXCLUDED_DIRS | _EXTRA_EXCLUDED_DIRS
+        # Scan canonical source and test trees before archival or unrelated folders.
+        # A capped scan must not spend its entire budget on generated test artifacts.
+        directory_priority = {
+            "src": 0, "source": 0, "app": 0, "lib": 0,
+            "tests": 1, "test": 1, "__tests__": 1, "spec": 1, "specs": 1,
+            "desktop": 2, "src-tauri": 2, "apps": 2, "packages": 2,
+            "frontend": 2, "backend": 2, "scripts": 3, "docs": 4,
+        }
         for current, dirs, names in os.walk(self.root, followlinks=False):
             current_path = Path(current)
             kept: list[str] = []
@@ -292,8 +302,16 @@ class RepositoryIntelligenceAnalyzer:
                     omitted += 1
                 else:
                     kept.append(name)
-            dirs[:] = sorted(kept, key=str.casefold)
+            dirs[:] = sorted(
+                kept, key=lambda name: (directory_priority.get(name.casefold(), 10), name.casefold())
+            )
             for name in sorted(names, key=str.casefold):
+                # A bounded scan must stop visiting the tree once the file cap is met.
+                # Previously large repositories continued to traverse and read every
+                # remaining source file even though none could be included.
+                if len(contents) >= self.MAX_FILES:
+                    scan_truncated = True
+                    break
                 path = current_path / name
                 relative = path.relative_to(self.root).as_posix()
                 if path.is_symlink() or not path.is_file() or RepositoryWorkspace._is_private(relative):
@@ -318,13 +336,20 @@ class RepositoryIntelligenceAnalyzer:
                 except (OSError, UnicodeDecodeError):
                     omitted += 1
                     continue
-                if len(contents) >= self.MAX_FILES:
-                    omitted += 1
-                    continue
                 contents[relative] = content
                 if language:
                     languages[relative] = language
                 total += size
+                if len(contents) >= self.MAX_FILES:
+                    scan_truncated = True
+                    break
+            if scan_truncated:
+                break
+        if scan_truncated:
+            self.warnings.append(
+                f"Repository scan truncated at {self.MAX_FILES} files; paths beyond the limit "
+                "were not inspected or counted in omitted_files."
+            )
         if omitted:
             self.warnings.append(f"{omitted} files or directories were omitted by safety, type, or scan limits.")
         return contents, languages, omitted
