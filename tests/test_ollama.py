@@ -146,3 +146,35 @@ def test_local_builder_schema_is_not_forced_on_orchestration_worker_prose():
         user_prompt="Produce a structured source edit.",
     )
     assert seen[-1]["format"] == _LOCAL_ROLE_SCHEMAS["builder"]
+
+
+
+def test_local_builder_schema_requires_function_body_for_single_scoped_target():
+    from kaldrax.live_validation import _LOCAL_ROLE_SCHEMAS
+    received = []
+
+    def opener(req, timeout):
+        received.append(json.loads(req.data))
+        return FakeResponse({"message": {"content": json.dumps({
+            "summary": "Fix the function",
+            "function_body_edits": [{"path": "src/operations.py",
+                                     "symbol": "subtract",
+                                     "body": "    return left - right\n"}],
+        })}})
+
+    client = LocalOllamaClient(
+        model="local-builder",
+        response_schema=_LOCAL_ROLE_SCHEMAS["builder"],
+        opener=opener,
+    )
+    payload = {
+        "edit_mode": "python-function-body",
+        "function_target": {"path": "src/operations.py", "symbol": "subtract"},
+    }
+    result = client.complete(
+        system_prompt="You are KALDRAX's repository implementation agent.",
+        user_prompt=json.dumps(payload),
+    )
+    assert "function_body_edits" in json.loads(result)
+    assert received[0]["format"]["required"] == ["summary", "function_body_edits"]
+    assert "edits" not in received[0]["format"]["properties"]

@@ -164,3 +164,41 @@ def test_llm_evaluator_still_rejects_duplicate_criterion_after_retry():
     with pytest.raises(EvaluationError, match="duplicate criterion"):
         LLMEvaluator(client).evaluate(task, "criterion-one")
     assert client.calls == 2
+
+
+
+def test_llm_evaluator_supplies_short_verbatim_evidence_hints_without_auto_passing():
+    from kaldrax.evaluation import _candidate_quote_hints
+
+    candidate = (
+        "Patch:\n"
+        "@@ -1,2 +1,2 @@\n"
+        "+    return left - right\n"
+        "Sandbox stderr:\n"
+        "Ran 2 tests in 0.001s\n"
+        "OK\n"
+    )
+    criteria = (
+        "The patch implements subtraction as left minus right.",
+        "Docker verification output reports Ran 2 tests.",
+    )
+    hints = _candidate_quote_hints(candidate, criteria)
+    assert "+    return left - right" in hints[criteria[0]]
+    assert "Ran 2 tests in 0.001s" in hints[criteria[1]]
+    assert all(excerpt in candidate for rows in hints.values() for excerpt in rows)
+
+    class InspectingClient:
+        def complete(self, *, system_prompt, user_prompt):
+            payload = json.loads(user_prompt)
+            assert payload["potential_verbatim_evidence_quotes"] == hints
+            assert "not proof" in payload["evidence_hints_warning"]
+            return json.dumps({
+                "criteria": [
+                    {"criterion": criteria[0], "passed": False, "evidence": ""},
+                    {"criterion": criteria[1], "passed": False, "evidence": ""},
+                ]
+            })
+
+    outcome = LLMEvaluator(InspectingClient()).evaluate(Task("Check", criteria), candidate)
+    assert outcome.passed is False
+    assert outcome.evidence == ()

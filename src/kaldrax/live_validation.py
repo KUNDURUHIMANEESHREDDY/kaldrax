@@ -42,8 +42,21 @@ _LOCAL_ROLE_SCHEMAS: dict[str, dict[str, object]] = {
                     "required": ["path", "old", "new"],
                 },
             },
+            "function_body_edits": {
+                "type": "array",
+                "description": "Preferred for existing Python functions: replace only indented statements",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "symbol": {"type": "string"},
+                        "body": {"type": "string"},
+                    },
+                    "required": ["path", "symbol", "body"],
+                },
+            },
         },
-        "required": ["summary", "edits"],
+        "required": ["summary"],
     },
     "reviewer": {
         "type": "object",

@@ -61,3 +61,60 @@ LFM3-VL 2B evaluator.
 
 Local evidence remains under .kaldrax/validation and is not committed or
 uploaded by this report. It may contain task output; it does not include keys.
+
+
+## Follow-up reliability microbenchmarks — 26 November 2026
+
+The default graph-planner candidates were tested on three separate non-repository
+tasks, using strict TaskDecomposer parsing and at most one model-generated
+correction per task. Results were: lfm3:1.7b 3/3, openbmb/minicpm5:latest
+2/3, qwen3.5:0.8b 1/3. These are schema-validity scores, not user-quality
+or full-orchestration success metrics. LFM3 often overdecomposed simple jobs.
+
+Strict evaluator tests supplied a verified Docker patch and expected test
+evidence and ran lfm3-vl:2b five independent times with an exact-quote hint
+map. All five evaluations passed and provided both verbatim quotes without
+a retry. Quote hints are selected verbatim from candidate evidence, but they
+are never treated as proof in themselves; the model still must decide
+whether the quote supports each criterion, and the final exact-quote check
+remains unchanged. The previous full team CLI benchmark remains 1/2;
+these controlled results do not supersede it.
+
+Detailed local benchmark reports:
+- .kaldrax/validation/planner-graph-reliability.json
+- .kaldrax/validation/evaluator-repeat-summary.json
+
+
+## Function-body implementation and follow-up tests
+
+The builder now supports function_body_edits with exact top-level Python
+function names. The host derives the old body from the immutable source
+snapshot and preserves the signature, docstring, and all other module-level
+statements. A task with an explicit file scope and one named function selects
+a compact, source-grounded function-body prompt and local Ollama JSON schema.
+
+The scripted integration and unit tests cover host-generated diffs, signature
+and docstring preservation, unsafe function names, invalid indentation,
+bad Python syntax, and the Docker-before-review hard gate.
+
+Live outcomes on the disposable pytoolz/toolz seeded-countby defect:
+
+- Focused standalone builder probe: first generation failed 3 Docker tests
+  (undefined result); second independent generation passed all 3 tests and
+  retained unrelated declarations. This isolated model output was not passed
+  through the four-agent acceptance workflow and was not applied.
+- Full normal CLI attempts with the expanded and then the compact Python
+  body-edit prompt: both failed overall. The most recent four-cycle run
+  produced syntactically valid patches that failed real Docker tests, including
+  use of an undefined Counter symbol. The workflow correctly skipped review
+  and evaluation on failing Docker tests, refused to apply, and returned
+  limit_reached. This remains the principal model reliability bottleneck.
+
+The role comparison also tested reviewer judgments on three controlled
+patch cases. Both MiniCPM5 and LFM3 1.7B scored 2/3 and mistakenly approved
+an out-of-scope diff. Explicit file-scope checks are therefore mandatory
+host-side gates and are not delegated to these small review models.
+
+The public-repository case is a seeded defect in genuine open-source code,
+not a naturally occurring, unpatched upstream issue. Do not count it as a
+successful full-workflow benchmark until all acceptance gates pass repeatedly.

@@ -599,3 +599,168 @@ def test_structured_python_edits_cannot_silently_remove_other_public_functions(t
     })
     with pytest.raises(WorkspaceError, match="removed existing Python declarations"):
         RepositoryTeamCoordinator._parse_builder_output(response, snapshot)
+
+
+
+def test_repository_skips_reviewer_and_evaluator_until_docker_tests_pass(tmp_path):
+    root = tmp_path / "docker-gated-review"
+    init_csv_repo(root)
+
+    class FailingOnceSandbox(SuccessfulSandbox):
+        def __init__(self):
+            super().__init__()
+            self.sequence = 0
+
+        def run_workspace(self, workspace, *, module, module_args, timeout_seconds):
+            self.sequence += 1
+            if self.sequence == 1:
+                return SandboxResult(
+                    exit_code=1, stdout="",
+                    stderr="Ran 2 tests in 0.001s\nFAILED (failures=1)",
+                    duration_ms=10, timed_out=False, output_truncated=False,
+                    container_image="fake:latest",
+                )
+            return super().run_workspace(
+                workspace, module=module, module_args=module_args,
+                timeout_seconds=timeout_seconds,
+            )
+
+    sandbox = FailingOnceSandbox()
+    coordinator, task = make_coordinator(root, sandbox)
+    coordinator.max_cycles = 2
+    report = coordinator.run(task, apply_changes=True)
+
+    assert report.status is RunStatus.PASSED
+    assert report.applied is True
+    assert sandbox.sequence == 2
+    assert report.cycles[0]["reviewer_skipped"] is True
+    assert report.cycles[0]["evaluation_skipped"] is True
+    assert len(coordinator.reviewer.prompts) == 1
+    assert len(coordinator.builder.prompts) == 2
+    assert any(
+        "FAILED (failures=1)" in part
+        for part in coordinator.builder.prompts[1][1]["feedback"]
+    )
+    assert report.cycles[1]["verification_exit_code"] == 0
+
+
+
+def test_function_body_edits_preserve_signature_docstring_and_other_definitions(tmp_path):
+    root = tmp_path / "function-body"
+    init_csv_repo(root)
+    target = root / "csv_reader.py"
+    target.write_text(
+        'def parse_rows(source: str) -> list[list[str]]:\n'
+        '    """Parse CSV while preserving quoted commas."""\n'
+        '    return [line.split(",") for line in source.splitlines() if line.strip()]\n'
+        '\ndef unrelated_api():\n    return 42\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(root), "add", "csv_reader.py"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "add docstring and unrelated function"], check=True)
+    workspace = RepositoryWorkspace(root)
+    snapshot = workspace.capture()
+    proposed = json.dumps({
+        "summary": "Use csv.reader only in parse_rows implementation.",
+        "function_body_edits": [{
+            "path": "csv_reader.py",
+            "symbol": "parse_rows",
+            "body": (
+                '    import csv\n'
+                '    import io\n'
+                '    rows = csv.reader(io.StringIO(source))\n'
+                '    return [row for row in rows if row and any(field.strip() for field in row)]\n'
+            ),
+        }],
+    })
+    summary, patch = RepositoryTeamCoordinator._parse_builder_output(proposed, snapshot)
+    assert "csv.reader" in patch
+    with workspace.staged_patch(snapshot, patch) as (staged, changed):
+        assert changed == ("csv_reader.py",)
+        text = (staged / "csv_reader.py").read_text(encoding="utf-8")
+        assert 'def parse_rows(source: str) -> list[list[str]]:' in text
+        assert '"""Parse CSV while preserving quoted commas."""' in text
+        assert 'def unrelated_api():\n    return 42' in text
+        assert 'rows = csv.reader(io.StringIO(source))' in text
+    assert 'line.split(",")' in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("edit", [
+    {"path": "csv_reader.py", "symbol": "invented_function", "body": "    return 1\n"},
+    {"path": "csv_reader.py", "symbol": "parse_rows", "body": "return 1\n"},
+    {"path": "csv_reader.py", "symbol": "parse_rows", "body": "    return (\n"},
+    {"path": "../out.py", "symbol": "parse_rows", "body": "    return 1\n"},
+])
+def test_function_body_edits_reject_invalid_source_or_unmatched_symbols(tmp_path, edit):
+    root = tmp_path / "invalid-function"
+    init_csv_repo(root)
+    snapshot = RepositoryWorkspace(root).capture()
+    proposed = json.dumps({"summary": "Invalid edit", "function_body_edits": [edit]})
+    with pytest.raises(WorkspaceError):
+        RepositoryTeamCoordinator._parse_builder_output(proposed, snapshot)
+
+
+def test_repository_team_accepts_function_body_edits_after_checks(tmp_path):
+    root = tmp_path / "function-end-to-end"
+    init_csv_repo(root)
+    coordinator, task = make_coordinator(root, SuccessfulSandbox())
+
+    class BodyBuilder:
+        def complete(self, *, system_prompt, user_prompt):
+            assert "function_body_edits" in json.loads(user_prompt)["python_function_response"]
+            return json.dumps({
+                "summary": "Repair the CSV parser implementation.",
+                "function_body_edits": [{
+                    "path": "csv_reader.py", "symbol": "parse_rows",
+                    "body": (
+                        '    import csv\n    import io\n'
+                        '    rows = csv.reader(io.StringIO(source))\n'
+                        '    return [row for row in rows if row and any(field.strip() for field in row)]\n'
+                    ),
+                }],
+            })
+
+    coordinator.builder = BodyBuilder()
+    report = coordinator.run(task, apply_changes=True)
+    assert report.status is RunStatus.PASSED
+    assert report.applied
+    assert "csv.reader" in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+
+def test_explicit_python_function_objective_selects_bounded_body_edit_mode(tmp_path):
+    root = tmp_path / "focused-function-mode"
+    init_csv_repo(root)
+    coordinator, default_task = make_coordinator(
+        root, SuccessfulSandbox(), allowed_paths=("csv_reader.py",),
+    )
+    task = Task(
+        "Repair parse_rows in csv_reader.py to handle quoted CSV data.",
+        default_task.acceptance_criteria,
+        project_id="csv-repair",
+    )
+
+    class ScopeAwareBuilder:
+        def complete(self, *, system_prompt, user_prompt):
+            payload = json.loads(user_prompt)
+            assert payload["edit_mode"] == "python-function-body"
+            assert payload["function_target"]["path"] == "csv_reader.py"
+            assert payload["function_target"]["symbol"] == "parse_rows"
+            assert "return [line.split" in payload["function_target"]["source"]
+            return json.dumps({
+                "summary": "Repair only the parse_rows body.",
+                "function_body_edits": [{
+                    "path": "csv_reader.py",
+                    "symbol": "parse_rows",
+                    "body": (
+                        '    import csv\n    import io\n'
+                        '    rows = csv.reader(io.StringIO(source))\n'
+                        '    return [row for row in rows if row and any(field.strip() for field in row)]\n'
+                    ),
+                }],
+            })
+
+    coordinator.builder = ScopeAwareBuilder()
+    result = coordinator.run(task, apply_changes=True)
+    assert result.status is RunStatus.PASSED
+    assert result.changed_files == ["csv_reader.py"]

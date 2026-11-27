@@ -248,6 +248,12 @@ class TaskDecomposer:
                     "otherwise use []"
                 ),
                 "single_task_rule": "For one straightforward objective, return one task",
+                "compact_planning_rule": (
+                    "For a simple summary, checklist, or test plan, use 1-3 tasks. "
+                    "Do not invent dependencies just to create stages. "
+                    "Larger graphs are appropriate only for genuinely independent "
+                    "and concrete implementation requirements."
+                ),
             },
         }, ensure_ascii=False)
         raw = self.planner.complete(

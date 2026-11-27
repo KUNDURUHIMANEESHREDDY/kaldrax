@@ -625,7 +625,8 @@ def test_team_provider_configuration_supports_native_local_ollama_without_api_ke
     assert all(isinstance(client, LocalOllamaClient) for client in clients.values())
     assert all(client.budget is budget for client in clients.values())
     assert clients["planner-local"].response_schema is None
-    assert clients["builder-local"].response_schema["required"] == ["summary", "edits"]
+    assert clients["builder-local"].response_schema["required"] == ["summary"]
+    assert "function_body_edits" in clients["builder-local"].response_schema["properties"]
     assert clients["reviewer-local"].response_schema["required"] == ["approved", "findings", "summary"]
     assert clients["evaluator-local"].response_schema["required"] == ["criteria"]
 

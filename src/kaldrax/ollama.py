@@ -118,6 +118,29 @@ class LocalOllamaClient:
                 schema = None
         if schema is None and "dependency-aware task decomposition planner" in system_prompt:
             schema = TASK_GRAPH_SCHEMA
+        if (
+            schema is not None
+            and "repository implementation agent" in system_prompt
+            and "function_body_edits" in schema.get("properties", {})
+        ):
+            try:
+                prompt_contract = json.loads(user_prompt)
+            except (ValueError, TypeError):
+                prompt_contract = {}
+            if (
+                isinstance(prompt_contract, dict)
+                and prompt_contract.get("edit_mode") == "python-function-body"
+                and isinstance(prompt_contract.get("function_target"), dict)
+            ):
+                properties = schema["properties"]
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "summary": properties["summary"],
+                        "function_body_edits": properties["function_body_edits"],
+                    },
+                    "required": ["summary", "function_body_edits"],
+                }
         if schema is not None:
             message["format"] = schema
         payload = json.dumps(message).encode("utf-8")

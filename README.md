@@ -271,6 +271,8 @@ The **same local provider settings** also work in the regular `kaldrax team` and
 
 Omit `--apply` for a dry run; add it only if you intentionally want the independently accepted patch applied to that checkout. `orchestrate` accepts the same local provider environment variables, but its task decomposition, checkpointing, and per-task acceptance still need separate end-to-end validation. Local model outputs are not automatically trustworthy; the expected tests and approvals must pass.
 
+For existing **top-level Python functions**, the builder may return `{"summary":"...","function_body_edits":[{"path":"module.py","symbol":"function_name","body":"    return value\n"}]}`. KALDRAX selects the exact existing function from the immutable Git snapshot and constructs a contextual diff, preserving its signature, docstring, and other top-level declarations. Invalid Python or changes outside the allowed file scope are rejected. This avoids relying on the model to reproduce an exact old-text block, but **it does not prove the generated function is correct**: real Docker verification, independent review, and evidence-backed evaluation remain mandatory. If Docker tests fail, KALDRAX sends the observed diagnostics directly to the builder without calling reviewers on a known failure.
+
 
 ### Docker sandbox for Python candidates
 

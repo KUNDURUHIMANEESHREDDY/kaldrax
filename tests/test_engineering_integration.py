@@ -180,3 +180,51 @@ def test_actual_docker_evaluator_rejection_keeps_checkout_unchanged(tmp_path):
     assert report.reviewer_approved is True
     assert report.evaluation is not None and report.evaluation.passed is False
     assert "line.split" in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+
+@pytest.mark.skipif(
+    os.getenv("KALDRAX_RUN_DOCKER_INTEGRATION") != "1",
+    reason="set KALDRAX_RUN_DOCKER_INTEGRATION=1 when Docker is available",
+)
+def test_actual_docker_accepts_host_derived_function_body_patch(tmp_path):
+    import json
+
+    root = tmp_path / "csv-function-body"
+    init_csv_repo(root)
+    coordinator, default_task = _actual_docker_coordinator(root, tmp_path / "sandbox")
+    coordinator.allowed_paths = ("csv_reader.py",)
+    coordinator.max_cycles = 1
+
+    class BodyBuilder:
+        def complete(self, *, system_prompt, user_prompt):
+            payload = json.loads(user_prompt)
+            assert payload["edit_mode"] == "python-function-body"
+            assert payload["function_target"]["symbol"] == "parse_rows"
+            return json.dumps({
+                "summary": "Fix CSV parsing in one function body.",
+                "function_body_edits": [{
+                    "path": "csv_reader.py",
+                    "symbol": "parse_rows",
+                    "body": (
+                        '    import csv\n    import io\n'
+                        '    rows = csv.reader(io.StringIO(source, newline=""))\n'
+                        '    return [row for row in rows if row and any(field.strip() for field in row)]\n'
+                    ),
+                }],
+            })
+
+    coordinator.builder = BodyBuilder()
+    task = Task(
+        "Fix parse_rows in csv_reader.py so quoted commas and blank rows work.",
+        default_task.acceptance_criteria,
+        project_id="csv-function-body-integration",
+    )
+    report = coordinator.run(task, apply_changes=True)
+    assert report.status is RunStatus.PASSED
+    assert report.applied is True
+    assert report.reviewer_approved is True
+    assert report.verification["exit_code"] == 0
+    assert report.verification["test_count"] == 2
+    text = (root / "csv_reader.py").read_text(encoding="utf-8")
+    assert "csv.reader" in text

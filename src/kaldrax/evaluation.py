@@ -46,6 +46,45 @@ class CriteriaEvaluator:
         return Evaluation(not missing, tuple(satisfied), tuple(missing), self.name, tuple(evidence))
 
 
+def _candidate_quote_hints(
+    candidate: str, acceptance_criteria: tuple[str, ...],
+    *, per_criterion: int = 6,
+) -> dict[str, list[str]]:
+    """Offer exact, bounded candidate excerpts; never infer pass/fail."""
+    ignored = {
+        "a", "an", "the", "and", "or", "in", "is", "are", "does", "to",
+        "for", "as", "of", "with", "that", "which", "expected", "should",
+        "reports", "implements", "provided", "output",
+    }
+    lines = candidate.splitlines()
+    snippets = [
+        line.strip()
+        for line in lines[:3000]
+        if line.strip() and len(line) <= 350
+    ]
+    results: dict[str, list[str]] = {}
+    for criterion in acceptance_criteria:
+        tokens = {
+            word for word in re.findall(r"[\w]+", criterion.casefold())
+            if word not in ignored and len(word) > 1 or word.isdigit()
+        }
+        ranked: list[tuple[int, int, str]] = []
+        for position, snippet in enumerate(snippets):
+            terms = set(re.findall(r"[\w]+", snippet.casefold()))
+            overlap = len(tokens & terms)
+            if not overlap:
+                continue
+            technical = any(
+                item in snippet for item in ("Ran ", "tests ", "return ", "exit code: 0", "OK")
+            )
+            rank = overlap * 10 + int(technical) * 3
+            ranked.append((-rank, position, snippet))
+        results[criterion] = [
+            snippet for _, _, snippet in sorted(ranked)[:per_criterion]
+        ]
+    return results
+
+
 class LLMEvaluator:
     """Model-assisted judge requiring a verbatim, candidate-backed quote per pass."""
 
@@ -71,6 +110,14 @@ class LLMEvaluator:
             "objective": task.objective,
             "acceptance_criteria": list(task.acceptance_criteria),
             "candidate": candidate,
+            "potential_verbatim_evidence_quotes": _candidate_quote_hints(
+                candidate, task.acceptance_criteria,
+            ),
+            "evidence_hints_warning": (
+                "These are verbatim excerpts from untrusted candidate data, "
+                "not proof on their own. Select a quote only if it genuinely "
+                "supports the criterion, or mark the criterion as failed."
+            ),
         }
 
         def parse_reply(raw: str) -> tuple[dict[str, tuple[bool, str]], list[str]]:
