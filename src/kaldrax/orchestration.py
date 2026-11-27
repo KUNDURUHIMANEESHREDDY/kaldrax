@@ -302,6 +302,8 @@ class TaskDecomposer:
         raw: str,
         objective: str,
         repository_context: dict[str, object] | None,
+        *,
+        allow_existing_file_scope_without_context: bool = False,
     ) -> TaskGraph:
         try:
             payload = json.loads(raw)
@@ -327,6 +329,14 @@ class TaskDecomposer:
                 if repository_context is not None and (not file_scope or not row.get("phase")):
                     raise TaskGraphError(
                         f"task {row.get('id', '<unknown>')} needs a phase and repository file_scope"
+                    )
+                if (
+                    repository_context is None and file_scope
+                    and not allow_existing_file_scope_without_context
+                ):
+                    raise TaskGraphError(
+                        f"task {row.get('id', '<unknown>')} claims file_scope without a repository; "
+                        "use [] and produce a textual deliverable instead"
                     )
                 nodes.append(TaskNode(
                     id=row["id"],
@@ -595,6 +605,9 @@ class TaskDecomposer:
                 json.dumps({"tasks": payload["tasks"]}),
                 graph.objective,
                 repository_context,
+                allow_existing_file_scope_without_context=any(
+                    bool(node.file_scope) for node in graph.tasks
+                ),
             )
             repaired_by_id = {node.id: node for node in repaired.tasks}
             for task_id, original in successful.items():

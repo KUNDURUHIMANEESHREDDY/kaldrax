@@ -764,3 +764,46 @@ def test_explicit_python_function_objective_selects_bounded_body_edit_mode(tmp_p
     result = coordinator.run(task, apply_changes=True)
     assert result.status is RunStatus.PASSED
     assert result.changed_files == ["csv_reader.py"]
+
+
+def test_function_body_rejects_new_undefined_global_before_docker(tmp_path):
+    root = tmp_path / "undefined-python-name"
+    init_csv_repo(root)
+    snapshot = RepositoryWorkspace(root).capture()
+    bad = json.dumps({
+        "summary": "Incorrect use of a nonexistent Counter helper",
+        "function_body_edits": [{
+            "path": "csv_reader.py",
+            "symbol": "parse_rows",
+            "body": "    return Counter(source)\n",
+        }],
+    })
+    with pytest.raises(WorkspaceError, match="undefined module/global names: Counter"):
+        RepositoryTeamCoordinator._parse_builder_output(bad, snapshot)
+
+
+def test_function_body_allows_existing_imports_local_imports_and_builtins(tmp_path):
+    root = tmp_path / "imported-python-names"
+    init_csv_repo(root)
+    snapshot = RepositoryWorkspace(root).capture()
+    good = json.dumps({
+        "summary": "Use local module import and builtin functions",
+        "function_body_edits": [{
+            "path": "csv_reader.py",
+            "symbol": "parse_rows",
+            "body": (
+                "    import csv\n"
+                "    return list(csv.reader(source.splitlines()))\n"
+            ),
+        }],
+    })
+    _, patch = RepositoryTeamCoordinator._parse_builder_output(good, snapshot)
+    assert "+    import csv" in patch
+
+
+def test_function_body_preflight_preserves_preexisting_global_names():
+    original = "def use_runtime_setting():\n    return SETTINGS\n"
+    changed = "def use_runtime_setting():\n    return SETTINGS or {}\n"
+    detect = RepositoryTeamCoordinator._unresolved_top_level_function_names
+    assert detect(original, "use_runtime_setting") == {"SETTINGS"}
+    assert detect(changed, "use_runtime_setting") == {"SETTINGS"}

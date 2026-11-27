@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import difflib
+import symtable
 import json
 import re
 from dataclasses import asdict, dataclass, field
@@ -250,6 +252,33 @@ class RepositoryTeamCoordinator:
         return summary.strip(), "".join(fragments)
 
     @staticmethod
+    def _unresolved_top_level_function_names(source: str, symbol: str) -> set[str]:
+        """Detect obvious unbound function globals without executing candidate code.
+
+        Only newly introduced unknown globals are rejected: unresolved names
+        already present in the original function are not treated as regressions.
+        This deliberately avoids guessing whether control-flow/local variables
+        are definitely assigned; those remain for Docker tests.
+        """
+        table = symtable.symtable(source, "<candidate>", "exec")
+        module_defined = {
+            item.get_name() for item in table.get_symbols()
+            if item.is_assigned() or item.is_imported() or item.is_namespace()
+        }
+        children = [
+            child for child in table.get_children()
+            if child.get_type() == "function" and child.get_name() == symbol
+        ]
+        if len(children) != 1:
+            raise WorkspaceError("function-body preflight could not resolve target function")
+        allowed = module_defined | set(dir(builtins))
+        return {
+            item.get_name() for item in children[0].get_symbols()
+            if item.is_referenced() and item.is_global()
+            and item.get_name() not in allowed
+        }
+
+    @staticmethod
     def _parse_function_body_edits(
         summary: str,
         edits: list[dict[str, object]],
@@ -339,6 +368,20 @@ class RepositoryTeamCoordinator:
                 ]
             if without_target(before) != without_target(after):
                 raise WorkspaceError("function body edit changed unrelated Python declarations")
+            prior_unknown = RepositoryTeamCoordinator._unresolved_top_level_function_names(
+                current, symbol,
+            )
+            candidate_unknown = RepositoryTeamCoordinator._unresolved_top_level_function_names(
+                changed, symbol,
+            )
+            newly_unknown = sorted(candidate_unknown - prior_unknown)
+            if newly_unknown:
+                raise WorkspaceError(
+                    "function body introduces undefined module/global names: "
+                    + ", ".join(newly_unknown[:10])
+                    + "; use an existing imported helper or define the value in "
+                    "the function body"
+                )
             after_targets = [
                 node for node in after.body
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -597,6 +640,18 @@ class RepositoryTeamCoordinator:
                     file.content for file in snapshot.files
                     if file.path == function_target["path"]
                 )
+                source_tree = ast.parse(source_file)
+                available_imports = [
+                    line for line in source_file.splitlines()[:100]
+                    if line.startswith(("import ", "from "))
+                ][:20]
+                available_module_symbols = sorted({
+                    name.asname or name.name.split(".")[0]
+                    for node in source_tree.body
+                    if isinstance(node, (ast.Import, ast.ImportFrom))
+                    for name in node.names
+                    if name.name != "*"
+                })
                 related_tests = [
                     {"path": file["path"], "content": file["content"][:1800]}
                     for file in model_workspace["files"]
@@ -608,7 +663,8 @@ class RepositoryTeamCoordinator:
                     "acceptance_criteria": list(task.acceptance_criteria),
                     "edit_mode": "python-function-body",
                     "function_target": function_target,
-                    "existing_module_imports": source_file[:1000],
+                    "existing_module_imports": available_imports,
+                    "available_module_symbols": available_module_symbols,
                     "related_tests": related_tests,
                     "cycle": cycle,
                     "feedback": feedback[-5:],
@@ -630,6 +686,8 @@ class RepositoryTeamCoordinator:
                     "Each function_body_edits item has path, symbol, and body. "
                     "The body must include ALL new implementation statements, "
                     "each line indented by four spaces; do not include def or docstrings. "
+                    "Use known helpers from available_module_symbols; do not invent "
+                    "unimported module names. Prefer simple, defined local variables. "
                     "Use imports already in the source. Preserve Python syntax. "
                     "If prior Docker tests failed, fix the reported runtime error. "
                     "The host generates the diff from the real source and tests it in Docker. "

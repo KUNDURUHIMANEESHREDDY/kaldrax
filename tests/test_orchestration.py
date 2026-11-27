@@ -1183,3 +1183,42 @@ def test_decomposer_repairs_invalid_placeholder_dependencies_once():
     assert graph.tasks[0].depends_on == ()
     assert len(planner.prompts) == 2
     assert "prior_graph_error" in planner.prompts[1]
+
+
+def test_prose_decomposer_cannot_invent_repository_file_scope():
+    class CorrectablePlanner:
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, *, system_prompt, user_prompt):
+            self.calls += 1
+            scope = ["invented/file.py"] if self.calls == 1 else []
+            return json.dumps({
+                "tasks": [{
+                    "id": "write-test-plan",
+                    "description": "Write a test plan for quoted CSV rows",
+                    "phase": "planning",
+                    "depends_on": [],
+                    "acceptance_criteria": ["quoted comma test cases"],
+                    "file_scope": scope,
+                }],
+            })
+
+    planner = CorrectablePlanner()
+    graph = TaskDecomposer(planner).decompose(
+        "Write a CSV test plan without repository changes",
+        ("quoted comma test cases",),
+    )
+    assert planner.calls == 2
+    assert graph.tasks[0].file_scope == ()
+    assert graph.tasks[0].id == "write-test-plan"
+
+
+def test_prose_graph_rejects_repository_scopes_even_if_path_is_safe():
+    raw = json.dumps({"tasks": [{
+        "id": "fake-file",
+        "description": "Claim to edit a source file",
+        "file_scope": ["src/realistic.py"],
+    }]})
+    with pytest.raises(TaskGraphError, match="without a repository"):
+        TaskDecomposer._parse_graph_response(raw, "No repository supplied", None)
