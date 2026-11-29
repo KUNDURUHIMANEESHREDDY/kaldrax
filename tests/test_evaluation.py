@@ -202,3 +202,12 @@ def test_llm_evaluator_supplies_short_verbatim_evidence_hints_without_auto_passi
     outcome = LLMEvaluator(InspectingClient()).evaluate(Task("Check", criteria), candidate)
     assert outcome.passed is False
     assert outcome.evidence == ()
+
+
+def test_semantic_code_hints_rank_added_lines_above_deleted_lines():
+    from kaldrax.evaluation import _candidate_quote_hints
+    candidate = "-    return helper(values[0])\n+    return values.reduce((sum, value) => sum + helper(value), 0);"
+    criterion = "Sum values with helper."
+    hints = _candidate_quote_hints(candidate, (criterion,))
+    assert hints[criterion][0].startswith("+")
+    assert all(quote in candidate for quote in hints[criterion])

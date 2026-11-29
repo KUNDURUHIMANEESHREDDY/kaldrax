@@ -467,3 +467,24 @@ def test_full_suite_preflight_rejects_missing_python_311_runtime(monkeypatch, tm
     )
     with pytest.raises(RuntimeError, match="requires the Python 3.11 CI runtime"):
         runner.preflight_full_suite()
+
+
+def test_node_profile_uses_fixed_command_and_existing_sandbox_limits(monkeypatch, tmp_path):
+    source = tmp_path / "node"
+    source.mkdir()
+    (source / "main.mjs").write_text("export const answer = 42;")
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/docker")
+    commands = []
+    def run_factory(command, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="25.0", stderr="")
+    def popen_factory(command, **kwargs):
+        commands.append(command)
+        return FakeProcess()
+    runner = WorkspaceSandboxRunner(image="node:22-alpine", workspace_root=tmp_path / "sandbox",
+                                    popen_factory=popen_factory, run_factory=run_factory)
+    with pytest.raises(ValueError, match="fixed command"):
+        runner.run_workspace(source, module="node-test", module_args=("--eval",))
+    runner.run_workspace(source, module="node-test", module_args=())
+    assert commands[-1][-5:] == ["--entrypoint", "node", "node:22-alpine", "--test", "--test-reporter=tap"]
+    assert commands[-1][commands[-1].index("--network")+1] == "none"
+    assert "--read-only" in commands[-1] and "--cap-drop" in commands[-1]

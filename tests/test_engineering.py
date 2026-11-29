@@ -1076,3 +1076,71 @@ def test_polyglot_dependency_source_evidence_is_committed_and_read_only(tmp_path
         assert row["content"] == files[path]
         assert row["commit"] == snapshot.head
     assert set(coordinator.allowed_paths) == scope
+
+
+@pytest.mark.parametrize("total,passed,failed,cancelled,skipped,todo,accepted", [
+    (3, 3, 0, 0, 0, 0, True),
+    (0, 0, 0, 0, 0, 0, False),
+    (3, 2, 0, 0, 1, 0, False),
+    (3, 2, 1, 0, 0, 0, False),
+    (3, 2, 0, 1, 0, 0, False),
+    (3, 2, 0, 0, 0, 1, False),
+])
+def test_node_profile_requires_complete_passing_test_summary(
+    tmp_path, total, passed, failed, cancelled, skipped, todo, accepted,
+):
+    root = tmp_path / "node-gate"
+    init_csv_repo(root)
+
+    class NodeSandbox(SuccessfulSandbox):
+        def run_workspace(self, workspace, *, module, module_args, timeout_seconds):
+            assert module == "node-test"
+            assert module_args == ()
+            output = (
+                f"# tests {total}\n# suites 0\n# pass {passed}\n# fail {failed}\n"
+                f"# cancelled {cancelled}\n# skipped {skipped}\n# todo {todo}\n"
+            )
+            return SandboxResult(exit_code=0, stdout=output, stderr="", duration_ms=12,
+                                 timed_out=False, output_truncated=False, container_image="node:22-alpine")
+
+    coordinator, task = make_coordinator(root, NodeSandbox())
+    coordinator.verify_module = "node-test"
+    coordinator.verify_args = ()
+    report = coordinator.run(task, apply_changes=True)
+    assert report.applied is accepted
+    assert report.reviewer_approved is accepted
+
+
+def test_scoped_node_planner_and_evaluator_receive_actual_source(tmp_path):
+    root = tmp_path / "node-grounded"
+    init_csv_repo(root)
+    (root / "src").mkdir()
+    (root / "src" / "helper.mjs").write_text("export function convert(n) { return n * 2; }\n", encoding="utf-8")
+    (root / "src" / "main.mjs").write_text("import { convert } from './helper.mjs';\nexport function total(values) { return convert(values[0]); }\n", encoding="utf-8")
+    (root / "tests" / "main.test.mjs").write_text("import { total } from '../src/main.mjs';\n// independently authored test evidence\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "--all"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "JavaScript fixture"], check=True)
+    coordinator, _ = make_coordinator(root, SuccessfulSandbox(), allowed_paths=("src/main.mjs",))
+    task = Task("Repair total", ("return values.map(convert)",), project_id="node-grounded")
+
+    class Builder:
+        def complete(self, *, system_prompt, user_prompt):
+            payload = json.loads(user_prompt)
+            assert any(item["path"] == "tests/main.test.mjs" for item in payload["workspace"]["files"])
+            assert any(item["path"] == "src/helper.mjs" for item in payload["local_dependency_evidence"])
+            return json.dumps({"summary": "Map each item", "edits": [{"path": "src/main.mjs", "old": "return convert(values[0]);", "new": "return values.map(convert);"}]})
+
+    class Judge:
+        def evaluate(self, task, candidate):
+            assert "export function convert(n) { return n * 2; }" in candidate
+            assert "independently authored test evidence" in candidate
+            assert "Objective: " not in candidate
+            return CriteriaEvaluator().evaluate(task, candidate)
+
+    coordinator.builder = Builder()
+    coordinator.evaluator = Judge()
+    report = coordinator.run(task, apply_changes=True)
+    assert report.applied
+    planner_source = coordinator.planner.prompts[0][1]["scoped_source_evidence"]
+    assert any(item["path"] == "src/main.mjs" for item in planner_source)
+    assert any(item["path"] == "tests/main.test.mjs" for item in planner_source)

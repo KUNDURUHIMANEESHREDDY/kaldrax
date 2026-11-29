@@ -56,7 +56,7 @@ class WorkspaceSandboxRunner(SandboxRunner):
         ".aws", ".ssh", ".docker", ".kube", "secrets", "credentials", "certs", "certificates",
     }
     ALLOWED_MODULES = {
-        "compileall", "unittest", "pytest", "pytest311",
+        "compileall", "unittest", "pytest", "pytest311", "node-test",
         "compileall311", "desktop", "ci-quality", "ci-quality311",
     }
     CI_QUALITY_VERIFICATION_COMMAND = (
@@ -178,7 +178,7 @@ class WorkspaceSandboxRunner(SandboxRunner):
             for item in module_args
         ):
             raise ValueError("verification arguments are invalid or exceed the size limit")
-        if module in {"desktop", "ci-quality", "ci-quality311"} and module_args:
+        if module in {"desktop", "ci-quality", "ci-quality311", "node-test"} and module_args:
             raise ValueError(f"{module} verification uses a fixed command and accepts no module arguments")
         if not 1 <= timeout_seconds <= 120:
             raise ValueError("timeout_seconds must be between 1 and 120")
@@ -223,6 +223,8 @@ class WorkspaceSandboxRunner(SandboxRunner):
                     else self.CI_QUALITY_VERIFICATION_COMMAND
                 )
                 command.extend([self.image, "/bin/sh", "-c", script])
+            elif module == "node-test":
+                command.extend(["--entrypoint", "node", self.image, "--test", "--test-reporter=tap"])
             elif module in {"pytest311", "compileall311"}:
                 python_module = "pytest" if module == "pytest311" else "compileall"
                 command.extend([

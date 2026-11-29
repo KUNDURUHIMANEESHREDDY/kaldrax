@@ -295,6 +295,8 @@ def _benchmark_evaluator(args: argparse.Namespace) -> int:
 def _team(args: argparse.Namespace) -> int:
     verify_module = getattr(args, "verify_module", "unittest")
     repository_sandbox = None
+    if verify_module == "node-test" and (args.workspace is None or args.verify_arg is not None):
+        raise ValueError("node-test requires --workspace and accepts no --verify-arg")
     if verify_module == "full":
         if args.workspace is None:
             raise ValueError("--verify-module full requires --workspace")
@@ -334,6 +336,7 @@ def _team(args: argparse.Namespace) -> int:
             "pytest": ("-q",),
             "compileall": ("-q", "."),
             "full": (),
+            "node-test": (),
         }
         if args.verify_module == "full" and args.verify_arg is not None:
             raise ValueError("--verify-arg cannot be combined with the fixed full verification profile")
@@ -346,7 +349,7 @@ def _team(args: argparse.Namespace) -> int:
             workspace_root=args.workspace,
             sandbox=repository_sandbox or WorkspaceSandboxRunner(
                 workspace_root=args.sandbox_workspace_root,
-                image=os.getenv("KALDRAX_SANDBOX_IMAGE") or None,
+                image=os.getenv("KALDRAX_SANDBOX_IMAGE") or ("node:22-alpine" if verify_module == "node-test" else None),
             ),
             verify_module=args.verify_module,
             verify_args=verify_args,
@@ -489,6 +492,8 @@ def _orchestrate(args: argparse.Namespace) -> int:
     if not args.criterion:
         raise ValueError("orchestrate requires at least one --criterion for independent evaluation")
     verify_module = getattr(args, "verify_module", "unittest")
+    if verify_module == "node-test" and (workspace_root is None or getattr(args, "verify_arg", None) is not None):
+        raise ValueError("node-test requires --workspace and accepts no --verify-arg")
     if verify_module == "full" and workspace_root is None:
         raise ValueError("--verify-module full requires --workspace")
     if workspace_root is not None and verify_module == "full":
@@ -882,6 +887,7 @@ def _orchestrate(args: argparse.Namespace) -> int:
             "pytest": ("-q",),
             "compileall": ("-q", "."),
             "full": (),
+            "node-test": (),
         }
         verify_args = (
             tuple(args.verify_arg)
@@ -916,7 +922,7 @@ def _orchestrate(args: argparse.Namespace) -> int:
                     workspace_root=getattr(
                         args, "sandbox_workspace_root", _state_path("sandbox")
                     ),
-                    image=os.getenv("KALDRAX_SANDBOX_IMAGE") or None,
+                    image=os.getenv("KALDRAX_SANDBOX_IMAGE") or ("node:22-alpine" if verify_module == "node-test" else None),
                 ),
                 verify_module=verify_module,
                 verify_args=verify_args,
@@ -1283,7 +1289,7 @@ def main() -> int:
     orchestrate.add_argument("--apply", action="store_true", help="apply the repository patch only after Docker verification, reviewer approval and independent evaluation")
     orchestrate.add_argument("--max-cycles", type=int, default=2, help="maximum repository patch repair cycles (1-5)")
     orchestrate.add_argument(
-        "--verify-module", choices=("unittest", "pytest", "compileall", "full"),
+        "--verify-module", choices=("unittest", "pytest", "compileall", "full", "node-test"),
         default="unittest",
         help="full runs pytest, deterministic CI checks, and compileall on Python 3.11/3.13, then desktop lint/build",
     )
@@ -1303,7 +1309,7 @@ def main() -> int:
     team.add_argument("--file-scope", action="append", default=None, help="exact allowed repository path; repeat for additional files")
     team.add_argument("--apply", action="store_true", help="apply the patch to the clean checkout after all checks pass")
     team.add_argument(
-        "--verify-module", choices=("unittest", "pytest", "compileall", "full"),
+        "--verify-module", choices=("unittest", "pytest", "compileall", "full", "node-test"),
         default="unittest",
         help="full runs pytest, deterministic CI checks, and compileall on Python 3.11/3.13, then desktop lint/build",
     )

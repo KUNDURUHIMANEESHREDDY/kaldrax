@@ -179,3 +179,21 @@ private-path exclusion, path traversal rejection and preservation of the edit
 allowlist. This is graph-guided evidence, not compiler-grade semantic API
 resolution; large or unresolved dependencies remain omitted. Live polyglot
 repair and repeated independent real-model acceptance remain open.
+
+## Live JavaScript acceptance — 29 November 2026
+
+Added the fixed Node.js TAP verification profile to the isolated Docker
+sandbox and team/orchestrate CLI. The initial disposable invoice fixture
+failed two of three baseline tests. The first live repair failed; supplying
+actual scoped source and .mjs tests then yielded four test-passing candidates,
+but the independent evaluator rejected each. Added bounded original dependency
+and test evidence to the judge, prioritizing added code over removed lines.
+A fresh run with four distinct local Ollama models passed on cycle 2, in
+56.3 seconds. Reviewer and evaluator approved, patch application succeeded,
+and a separate Node 22 Docker invocation passed all three unchanged tests.
+Only src/invoice.mjs changed. Evidence: .kaldrax/validation/node-live-j8eun86t-summary.json
+and corresponding CLI report. This is a controlled JavaScript fixture, not
+an unfamiliar upstream repository or a mixed-language application repair.
+Regression evidence: 90 passed before the evaluator evidence change; 15
+ evaluator tests and 7 focused engineering tests passed after it. Repeated
+live success and Rust/Go/C execution remain open.
