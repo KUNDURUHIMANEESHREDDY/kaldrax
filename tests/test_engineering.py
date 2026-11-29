@@ -807,3 +807,272 @@ def test_function_body_preflight_preserves_preexisting_global_names():
     detect = RepositoryTeamCoordinator._unresolved_top_level_function_names
     assert detect(original, "use_runtime_setting") == {"SETTINGS"}
     assert detect(changed, "use_runtime_setting") == {"SETTINGS"}
+
+
+
+def test_named_function_mode_rejects_patch_and_other_function_edits(tmp_path):
+    root = tmp_path / "exact-function-boundary"
+    init_csv_repo(root)
+    snapshot = RepositoryWorkspace(root).capture()
+    target = {"path": "csv_reader.py", "symbol": "parse_rows"}
+    attempts = [
+        {"summary": "Try to bypass function scope using a Git patch", "patch": PATCH},
+        {"summary": "Try to bypass function scope using structured edits",
+         "edits": [{"path": "csv_reader.py", "old": "return []", "new": "return []"}]},
+        {"summary": "Try changing another function",
+         "function_body_edits": [
+             {"path": "csv_reader.py", "symbol": "other", "body": "    return 1\n"}]},
+        {"summary": "Try changing another path",
+         "function_body_edits": [
+             {"path": "tests/test_csv.py", "symbol": "parse_rows",
+              "body": "    return 1\n"}]},
+        {"summary": "Try two edits",
+         "function_body_edits": [
+             {"path": "csv_reader.py", "symbol": "parse_rows", "body": "    return []\n"},
+             {"path": "csv_reader.py", "symbol": "other", "body": "    return 1\n"}]},
+    ]
+    for attempt in attempts:
+        with pytest.raises(WorkspaceError, match="named Python function task requires"):
+            RepositoryTeamCoordinator._parse_builder_output(
+                json.dumps(attempt), snapshot, required_function_target=target,
+            )
+    good = json.dumps({
+        "summary": "Replace only the selected body",
+        "function_body_edits": [{
+            "path": "csv_reader.py", "symbol": "parse_rows",
+            "body": "    return []\n",
+        }],
+    })
+    _, patch = RepositoryTeamCoordinator._parse_builder_output(
+        good, snapshot, required_function_target=target,
+    )
+    assert "def parse_rows" in patch
+    assert "+    return []" in patch
+
+
+def test_named_function_run_cannot_bypass_selected_symbol_with_raw_diff(tmp_path):
+    root = tmp_path / "function-hard-veto"
+    init_csv_repo(root)
+    coordinator, task = make_coordinator(
+        root, SuccessfulSandbox(), allowed_paths=("csv_reader.py",),
+    )
+    coordinator.max_cycles = 1
+    task = Task(
+        "Repair parse_rows in csv_reader.py without modifying unrelated code",
+        task.acceptance_criteria, project_id="function-boundary",
+    )
+    result = coordinator.run(task, apply_changes=True)
+    assert result.status is RunStatus.LIMIT_REACHED
+    assert result.applied is False
+    assert result.cycles[0]["patch_valid"] is False
+    assert "named Python function task requires" in " ".join(result.events)
+    assert 'line.split(",")' in (root / "csv_reader.py").read_text(encoding="utf-8")
+
+
+
+def test_preserved_function_name_does_not_hide_primary_python_edit_target(tmp_path):
+    root = tmp_path / "preservation-clause"
+    init_csv_repo(root)
+    file = root / "csv_reader.py"
+    file.write_text(
+        file.read_text(encoding="utf-8")
+        + "\ndef partitionby(seq):\n    return tuple(seq)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(root), "add", "csv_reader.py"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "Add unrelated API"], check=True)
+    coordinator, original_task = make_coordinator(
+        root, SuccessfulSandbox(), allowed_paths=("csv_reader.py",),
+    )
+    task = Task(
+        "Repair parse_rows in csv_reader.py; preserve partitionby unchanged.",
+        original_task.acceptance_criteria,
+        project_id="primary-symbol-selection",
+    )
+
+    class FocusedBuilder:
+        def complete(self, *, system_prompt, user_prompt):
+            data = json.loads(user_prompt)
+            assert data["edit_mode"] == "python-function-body"
+            assert data["function_target"]["symbol"] == "parse_rows"
+            assert data["function_target"]["path"] == "csv_reader.py"
+            return json.dumps({
+                "summary": "Fix parse_rows while retaining partitionby",
+                "function_body_edits": [{
+                    "path": "csv_reader.py",
+                    "symbol": "parse_rows",
+                    "body": (
+                        "    import csv\n    import io\n"
+                        "    rows = csv.reader(io.StringIO(source))\n"
+                        "    return [row for row in rows if row and any(field.strip() for field in row)]\n"
+                    ),
+                }],
+            })
+
+    coordinator.builder = FocusedBuilder()
+    report = coordinator.run(task, apply_changes=True)
+    assert report.status is RunStatus.PASSED
+    assert report.applied is True
+    after = file.read_text(encoding="utf-8")
+    assert "rows = csv.reader(io.StringIO(source))" in after
+    assert "def partitionby(seq):\n    return tuple(seq)" in after
+
+
+def test_two_actionable_python_symbols_do_not_silently_choose_one(tmp_path):
+    root = tmp_path / "ambiguous-function-target"
+    init_csv_repo(root)
+    file = root / "csv_reader.py"
+    file.write_text(
+        file.read_text(encoding="utf-8")
+        + "\ndef partitionby(seq):\n    return tuple(seq)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(root), "add", "csv_reader.py"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "Add API"], check=True)
+    coordinator, original_task = make_coordinator(
+        root, SuccessfulSandbox(), allowed_paths=("csv_reader.py",),
+    )
+    task = Task(
+        "Repair parse_rows and partitionby in csv_reader.py.",
+        original_task.acceptance_criteria,
+        project_id="multi-symbol-not-forced",
+    )
+
+    class InspectingBuilder:
+        def complete(self, *, system_prompt, user_prompt):
+            data = json.loads(user_prompt)
+            assert data["function_target"] is None
+            assert data["edit_mode"] == "general"
+            return json.dumps({"summary": "General scoped diff", "patch": PATCH})
+
+    coordinator.builder = InspectingBuilder()
+    coordinator.max_cycles = 1
+    report = coordinator.run(task, apply_changes=False)
+    # This test checks scope selection only; the scripted patch may be rejected
+    # by independent acceptance without weakening that requirement.
+    assert report.status in {RunStatus.PASSED, RunStatus.LIMIT_REACHED}
+    assert report.applied is False
+
+
+
+def test_scoped_reviewer_receives_bounded_repository_impact_context(tmp_path):
+    root = tmp_path / "reviewer-context-budget"
+    init_csv_repo(root)
+    for i in range(25):
+        (root / f"unrelated_{i}.py").write_text(
+            f"def unrelated_{i}():\n    return {i}\n", encoding="utf-8",
+        )
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "Add unrelated modules"], check=True)
+    coordinator, task = make_coordinator(
+        root, SuccessfulSandbox(), allowed_paths=("csv_reader.py",),
+    )
+
+    class InspectingReviewer:
+        def complete(self, *, system_prompt, user_prompt):
+            assert len(user_prompt) < 16000
+            payload = json.loads(user_prompt)
+            assert payload["allowed_paths"] == ["csv_reader.py"]
+            assert payload["changed_files"] == ["csv_reader.py"]
+            info = payload["repository_impact"]
+            assert not any(
+                row.get("path", "").startswith("unrelated_")
+                for row in info.get("files", [])
+            )
+            assert "verification" in payload
+            return json.dumps({
+                "approved": True, "findings": [], "summary": "Verified scoped change.",
+            })
+
+    coordinator.reviewer = InspectingReviewer()
+    report = coordinator.run(task, apply_changes=False)
+    assert report.status is RunStatus.PASSED
+    assert report.reviewer_approved is True
+
+
+@pytest.mark.parametrize("first,expected_calls,applied", [
+    ("invalid JSON", 2, True),
+    ('{"approved":false,"findings":["Missing test coverage"],"summary":"Rejected"}', 1, False),
+])
+def test_reviewer_retries_only_malformed_responses(tmp_path, first, expected_calls, applied):
+    root = tmp_path / "reviewer-retry"
+    init_csv_repo(root)
+    coordinator, task = make_coordinator(root, SuccessfulSandbox())
+
+    class Reviewer:
+        def __init__(self):
+            self.prompts = []
+
+        def complete(self, *, system_prompt, user_prompt):
+            self.prompts.append(user_prompt)
+            if len(self.prompts) == 1:
+                return first
+            return '{"approved":true,"findings":[],"summary":"Verified"}'
+
+    reviewer = Reviewer()
+    coordinator.reviewer = reviewer
+    report = coordinator.run(task, apply_changes=True)
+    assert len(reviewer.prompts) == expected_calls
+    assert report.applied is applied
+    if expected_calls == 2:
+        assert reviewer.prompts[0] == reviewer.prompts[1]
+        assert "cycle_1_reviewer_schema_retry" in report.events
+
+
+def test_local_import_contract_reads_omitted_tracked_source(tmp_path):
+    root = tmp_path / "helper-contract"
+    init_csv_repo(root)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "target.py").write_text(
+        "from .helpers import lookup as find\n", encoding="utf-8")
+    (root / "pkg" / "helpers.py").write_text(
+        'def lookup(index, seq):\n    """Select an element by index."""\n    return seq[index]\n',
+        encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "pkg"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "helper API"], check=True)
+    coordinator, _ = make_coordinator(root, SuccessfulSandbox())
+    snapshot = coordinator.workspace.capture(preferred_paths=("pkg/target.py",))
+    from dataclasses import replace
+    snapshot = replace(snapshot, files=tuple(f for f in snapshot.files if f.path != "pkg/helpers.py"))
+    contracts = coordinator._python_import_contracts(snapshot, "pkg/target.py", "from .helpers import lookup as find")
+    assert contracts == [{"name": "find", "path": "pkg/helpers.py",
+                          "signature": "lookup(index, seq)", "docstring": "Select an element by index."}]
+
+
+def test_polyglot_dependency_source_evidence_is_committed_and_read_only(tmp_path):
+    from kaldrax.repository_intelligence import RepositoryIntelligenceAnalyzer
+    root = tmp_path / "polyglot-contracts"
+    init_csv_repo(root)
+    files = {
+        "web/main.ts": "import { normalize } from './helper';\nexport const run = normalize;\n",
+        "web/helper.ts": "export function normalize(x: string): string { return x.trim(); }\n",
+        "go.mod": "module example.com/service\n\ngo 1.22\n",
+        "cmd/main.go": 'package main\nimport "example.com/service/internal/app"\nfunc main() { app.Run() }\n',
+        "internal/app/app.go": "package app\nfunc Run() {}\n",
+        "src/main.rs": "mod engine;\nfn main() { engine::run(); }\n",
+        "src/engine.rs": "pub fn run() {}\n",
+        "native/main.c": '#include "helper.h"\nint main(void) { return helper(); }\n',
+        "native/helper.h": "int helper(void);\n",
+        ".env": "SECRET=not-for-model\n",
+    }
+    for path, content in files.items():
+        dest = root / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "--all"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "polyglot"], check=True)
+    scope = {"web/main.ts", "cmd/main.go", "src/main.rs", "native/main.c"}
+    coordinator, _ = make_coordinator(root, SuccessfulSandbox(), allowed_paths=tuple(sorted(scope)))
+    snapshot = coordinator.workspace.capture()
+    graph = RepositoryIntelligenceAnalyzer(root).analyze().to_prompt()
+    graph["dependencies"].append({"source": "web/main.ts", "target": ".env"})
+    graph["dependencies"].append({"source": "web/main.ts", "target": "../outside.ts"})
+    # Even after the working tree changes, the evidence comes from the pinned blob.
+    (root / "web/helper.ts").write_text("changed after snapshot", encoding="utf-8")
+    rows = coordinator._dependency_source_evidence(snapshot, graph, scope)
+    found = {row["path"]: row for row in rows}
+    assert set(found) == {"web/helper.ts", "internal/app/app.go", "src/engine.rs", "native/helper.h"}
+    for path, row in found.items():
+        assert row["content"] == files[path]
+        assert row["commit"] == snapshot.head
+    assert set(coordinator.allowed_paths) == scope

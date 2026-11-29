@@ -162,6 +162,7 @@ def _client(model: str, budget: RunBudget) -> OpenAICompatibleClient | LocalOlla
         # The four model identifiers are required to differ in team/orchestrate.
         # Reuse the strict native JSON schemas for each role as in validate-live.
         role_env = {
+            "planner": "KALDRAX_PLANNER_MODEL",
             "builder": "KALDRAX_MODEL",
             "reviewer": "KALDRAX_REVIEWER_MODEL",
             "evaluator": "KALDRAX_EVALUATOR_MODEL",
@@ -178,6 +179,7 @@ def _client(model: str, budget: RunBudget) -> OpenAICompatibleClient | LocalOlla
             max_tokens=int(os.getenv("KALDRAX_MAX_TOKENS", "2048")),
             response_schema=_LOCAL_ROLE_SCHEMAS.get(role),
             budget=budget,
+            role=role or "default",
         )
     return OpenAICompatibleClient(
         api_key=os.getenv("KALDRAX_API_KEY", ""),

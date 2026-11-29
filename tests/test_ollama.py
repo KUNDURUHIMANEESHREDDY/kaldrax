@@ -176,5 +176,55 @@ def test_local_builder_schema_requires_function_body_for_single_scoped_target():
         user_prompt=json.dumps(payload),
     )
     assert "function_body_edits" in json.loads(result)
-    assert received[0]["format"]["required"] == ["summary", "function_body_edits"]
-    assert "edits" not in received[0]["format"]["properties"]
+    schema = received[0]["format"]
+    assert schema["required"] == ["summary", "function_body_edits"]
+    assert schema["additionalProperties"] is False
+    assert "edits" not in schema["properties"]
+    body = schema["properties"]["function_body_edits"]
+    assert body["minItems"] == 1 and body["maxItems"] == 1
+    assert body["items"]["properties"]["path"]["enum"] == ["src/operations.py"]
+    assert body["items"]["properties"]["symbol"]["enum"] == ["subtract"]
+
+
+@pytest.mark.parametrize("role,expected", [
+    ("planner", 4096), ("builder", 8192),
+    ("reviewer", 4096), ("evaluator", 4096),
+])
+def test_local_context_role_defaults_preserve_full_prompt(role, expected):
+    seen = {}
+    def opener(req, timeout):
+        seen.update(json.loads(req.data))
+        return FakeResponse({"message": {"content": "ok"}})
+    client = LocalOllamaClient(model="m", role=role, opener=opener, max_tokens=512)
+    source = "def greet():\n    return 'hello'\n"
+    client.complete(system_prompt="inspect", user_prompt=source)
+    assert seen["options"]["num_ctx"] == expected
+    assert seen["options"]["num_predict"] == 512
+    assert seen["messages"][1]["content"] == source
+
+
+def test_local_context_grows_for_full_unicode_source():
+    seen = {}
+    def opener(req, timeout):
+        seen.update(json.loads(req.data))
+        return FakeResponse({"message": {"content": "ok"}})
+    source = "é" * 6000
+    client = LocalOllamaClient(model="m", role="builder", opener=opener, max_tokens=1000)
+    client.complete(system_prompt="inspect", user_prompt=source)
+    assert seen["options"]["num_ctx"] == 16384
+    assert seen["messages"][1]["content"] == source
+
+
+def test_oversized_context_rejected_before_provider_or_budget():
+    budget = RunBudget(max_calls=1)
+    def opener(*args, **kwargs):
+        pytest.fail("oversized prompt must not reach provider")
+    client = LocalOllamaClient(model="m", role="evaluator", opener=opener, budget=budget)
+    with pytest.raises(LLMProviderError, match="evaluator context limit exceeded"):
+        client.complete(system_prompt="inspect", user_prompt="x" * 16000)
+    assert budget.snapshot().calls == 0
+
+
+def test_invalid_local_context_role_rejected():
+    with pytest.raises(ValueError, match="unknown local Ollama role"):
+        LocalOllamaClient(model="m", role="unknown")

@@ -118,3 +118,64 @@ host-side gates and are not delegated to these small review models.
 The public-repository case is a seeded defect in genuine open-source code,
 not a naturally occurring, unpatched upstream issue. Do not count it as a
 successful full-workflow benchmark until all acceptance gates pass repeatedly.
+
+
+## Three-attempt seeded Toolz benchmark (isolated full workflow)
+
+A repeated run used three separate disposable Git clones of the same seeded
+public pytoolz/toolz defect, with identical task text and the same four local
+roles (lfm3:1.7b planner, qwen2.5:3b-instruct builder, MiniCPM5 reviewer,
+LFM3-VL 2B evaluator). Every checkout initially failed the same tests.
+
+- Attempt 1: limit_reached, no application. First patch passed Git staging but
+  accidentally inserted an unrelated partitionby definition into countby,
+  causing a Python syntax error (the sandbox reported one failed import test).
+  Later edits were out of scope or referenced nonexistent source text.
+- Attempt 2: limit_reached, no application. All four candidate patches were
+  rejected before Docker because their old-text context did not match the
+  original toolz/recipes.py source.
+- Attempt 3: limit_reached, no application. Same four exact-source mismatch
+  failures; no Docker test or reviewer/evaluator called.
+- Total: **0 of 3 full successes**, **0 patches applied**, all three
+  failures rejected. These are negative performance results, not a release
+  acceptance pass.
+
+The repeated experiments revealed that merely instructing a model to edit
+one named function was insufficient: it could emit a raw diff or ordinary
+structured edits instead. After the benchmark, the host implementation was
+tightened to require exactly one function_body_edits entry for the selected
+path/symbol; it rejects raw diffs and other edit formats in named-function
+mode. The native Ollama schema now restricts the format, exact path, symbol,
+and number of edits, but host validation remains the final authority.
+
+Untracked full evidence: .kaldrax/validation/toolz-repeat-benchmark/summary.json
+and per-attempt model workflow outputs. These checkouts must remain disposable;
+never use the benchmark to modify a production checkout. Model correctness
+across unfamiliar repositories remains the P0 blocker.
+
+## Live four-agent acceptance — 29 November 2026
+
+The bounded-context experiment initially failed (0/1, 46.2 seconds). A
+reviewer-format retry experiment also failed (0/1, 50.2 seconds). Both
+preserved the checkout. Traces identified repeated misuse of an imported
+helper whose definition was omitted from the bounded source snapshot.
+
+With direct local Python import contracts supplied from the captured revision,
+a fresh disposable seeded Toolz checkout passed the full four-agent workflow
+in 126.0 seconds, on cycle 3. The planner, builder, reviewer and evaluator
+used real local Ollama models. The independent reviewer and evaluator both
+approved, the patch was applied, and a separate Docker invocation verified
+all three unchanged regression tests after application. Only toolz/recipes.py
+was modified. This proves one successful seeded real-repository repair, not
+repeated success or repair of an unmodified upstream issue.
+
+Evidence: .kaldrax/validation/toolz-import-contract-20261129-080343/summary.json
+and the associated CLI report, kept locally rather than uploading raw traces.
+
+The general builder also receives bounded, read-only local dependency source
+from resolved repository graph edges and the pinned Git tree. Fixture tests
+cover TypeScript, Go, Rust and C, including immutable source provenance,
+private-path exclusion, path traversal rejection and preservation of the edit
+allowlist. This is graph-guided evidence, not compiler-grade semantic API
+resolution; large or unresolved dependencies remain omitted. Live polyglot
+repair and repeated independent real-model acceptance remain open.

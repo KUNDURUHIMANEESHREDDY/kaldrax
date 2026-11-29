@@ -10,6 +10,30 @@ from .budgets import BudgetReservation, RunBudget
 from .llm import ChatCompletion, ChatUsage, LLMProviderError
 
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# (minimum allocation, maximum allocation), in tokens. Size each request
+# from its full UTF-8 input plus output allowance and chat-template headroom.
+_CONTEXT_LIMITS = {
+    "planner": (4096, 32768),
+    "builder": (8192, 32768),
+    "reviewer": (4096, 32768),
+    "evaluator": (4096, 16384),
+    "default": (4096, 32768),
+}
+_CONTEXT_HEADROOM = 1024
+
+
+def _context_window(role: str, prompt_bytes: int, output_tokens: int) -> int:
+    floor, ceiling = _CONTEXT_LIMITS[role]
+    # A byte-per-token estimate is intentionally conservative. Never truncate
+    # source or acceptance evidence to fit a smaller context.
+    required = prompt_bytes + output_tokens + _CONTEXT_HEADROOM
+    if required > ceiling:
+        raise LLMProviderError(
+            f"Local Ollama {role} context limit exceeded "
+            f"(estimated {required} tokens, limit {ceiling}); narrow task scope "
+            "or split the task without dropping required evidence"
+        )
+    return max(floor, 1 << (required - 1).bit_length())
 
 # Constrain only graph-planning prompts. Ordinary engineering planning remains
 # free-form prose and should not be forced into a graph object.
@@ -51,6 +75,7 @@ class LocalOllamaClient:
         max_tokens: int = 2048,
         response_schema: dict[str, object] | None = None,
         budget: RunBudget | None = None,
+        role: str = "default",
         opener=urlopen,
     ) -> None:
         parsed = urlsplit(base_url)
@@ -68,6 +93,9 @@ class LocalOllamaClient:
             raise ValueError("model must not be empty")
         if timeout <= 0 or max_tokens < 1:
             raise ValueError("timeout and max_tokens must be positive")
+        if role not in _CONTEXT_LIMITS:
+            raise ValueError("unknown local Ollama role")
+        self.role = role
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -84,6 +112,8 @@ class LocalOllamaClient:
 
     def complete_with_usage(self, *, system_prompt: str, user_prompt: str) -> ChatCompletion:
         prompt_bytes = len((system_prompt + user_prompt).encode("utf-8"))
+        # Check before reserving shared budget or making a network request.
+        context = _context_window(self.role, prompt_bytes, self.max_tokens)
         reservation: BudgetReservation | None = None
         tokens = self.max_tokens
         timeout = self.timeout
@@ -100,7 +130,7 @@ class LocalOllamaClient:
             ],
             "think": False,
             "stream": False,
-            "options": {"num_predict": tokens},
+            "options": {"num_predict": tokens, "num_ctx": context},
         }
         schema = self.response_schema
         if schema is not None:
@@ -133,14 +163,36 @@ class LocalOllamaClient:
                 and isinstance(prompt_contract.get("function_target"), dict)
             ):
                 properties = schema["properties"]
-                schema = {
-                    "type": "object",
-                    "properties": {
-                        "summary": properties["summary"],
-                        "function_body_edits": properties["function_body_edits"],
-                    },
-                    "required": ["summary", "function_body_edits"],
-                }
+                target = prompt_contract["function_target"]
+                if (
+                    isinstance(target.get("path"), str) and target["path"]
+                    and isinstance(target.get("symbol"), str) and target["symbol"]
+                ):
+                    body_property = properties["function_body_edits"]
+                    body_item = body_property["items"]
+                    schema = {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "summary": properties["summary"],
+                            "function_body_edits": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "path": {"type": "string", "enum": [target["path"]]},
+                                        "symbol": {"type": "string", "enum": [target["symbol"]]},
+                                        "body": body_item["properties"]["body"],
+                                    },
+                                    "required": ["path", "symbol", "body"],
+                                },
+                            },
+                        },
+                        "required": ["summary", "function_body_edits"],
+                    }
         if schema is not None:
             message["format"] = schema
         payload = json.dumps(message).encode("utf-8")

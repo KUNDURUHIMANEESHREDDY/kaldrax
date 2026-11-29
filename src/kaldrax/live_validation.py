@@ -377,6 +377,7 @@ def run_live_validation(*, artifacts: Path, timeout_seconds: int = 90) -> tuple[
                     max_tokens=int(os.getenv("KALDRAX_MAX_TOKENS", "2048")),
                     response_schema=_LOCAL_ROLE_SCHEMAS.get(role),
                     budget=budget,
+                    role=role,
                 )
             else:
                 raw = OpenAICompatibleClient(
