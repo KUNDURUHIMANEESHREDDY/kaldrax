@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Icon } from "../components/Icons";
+import { useToast } from "../hooks/useToast";
 import {
   benchmarkReviewState,
   benchmarkReviewUpdate,
@@ -10,7 +11,9 @@ import {
   memoryConflicts,
   type BenchmarkReviewState,
   type QualityReviewState,
+  type RetentionPolicy,
   memoryResolveConflict,
+  memoryRetention,
   memoryReview,
   memorySearch,
   repositoryApplyFile,
@@ -679,11 +682,17 @@ export function MemoryPage({ settings }: Pick<WorkflowProps, "settings">) {
   const [includePending, setIncludePending] = useState(true);
   const [items, setItems] = useState<MemoryItem[]>([]);
   const [conflicts, setConflicts] = useState<MemoryConflict[]>([]);
-  const [activeTab, setActiveTab] = useState<"search" | "conflicts" | "benchmark" | "quality-benchmark">("search");
+  const [activeTab, setActiveTab] = useState<"search" | "conflicts" | "benchmark" | "quality-benchmark" | "retention">("search");
   const [reviewer, setReviewer] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const toast = useToast();
+  const [retentionProject, setRetentionProject] = useState(settings.projectId);
+  const [policy, setPolicy] = useState<RetentionPolicy | null>(null);
+  const [episodicDays, setEpisodicDays] = useState("");
+  const [semanticDays, setSemanticDays] = useState("");
+  const [retentionBusy, setRetentionBusy] = useState(false);
 
   const search = useCallback(async (event?: FormEvent) => {
     event?.preventDefault();
@@ -734,6 +743,84 @@ export function MemoryPage({ settings }: Pick<WorkflowProps, "settings">) {
     });
     return () => { cancelled = true; };
   }, [activeTab, settings.enginePath, settings.pythonExecutable, settings.projectId]);
+
+  const loadPolicy = useCallback(async () => {
+    const project = retentionProject.trim();
+    if (!project) {
+      toast.error("Retention policy", "Enter a project ID before loading the policy.");
+      return;
+    }
+    setRetentionBusy(true);
+    try {
+      const result = await memoryRetention({
+        enginePath: settings.enginePath, pythonExecutable: settings.pythonExecutable,
+        projectId: project,
+      });
+      setPolicy(result);
+      setEpisodicDays(String(result.episodic_ttl_days));
+      setSemanticDays(String(result.semantic_ttl_days));
+    } catch (reason) {
+      toast.error("Retention policy", reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setRetentionBusy(false);
+    }
+  }, [settings.enginePath, settings.pythonExecutable, retentionProject, toast]);
+
+  const savePolicy = useCallback(async (event?: FormEvent) => {
+    event?.preventDefault();
+    const project = retentionProject.trim();
+    if (!project) {
+      toast.error("Retention policy", "Enter a project ID before saving the policy.");
+      return;
+    }
+    const episodic = episodicDays.trim() ? Number(episodicDays) : undefined;
+    const semantic = semanticDays.trim() ? Number(semanticDays) : undefined;
+    const invalid = (value: number | undefined) =>
+      value !== undefined && (!Number.isInteger(value) || value < 1);
+    if (episodic === undefined && semantic === undefined) {
+      toast.error("Retention policy", "Enter at least one TTL in days to save.");
+      return;
+    }
+    if (invalid(episodic) || invalid(semantic)) {
+      toast.error("Retention policy", "TTL values must be positive whole numbers of days.");
+      return;
+    }
+    setRetentionBusy(true);
+    try {
+      const result = await memoryRetention({
+        enginePath: settings.enginePath, pythonExecutable: settings.pythonExecutable,
+        projectId: project, episodicDays: episodic, semanticDays: semantic,
+      });
+      setPolicy(result);
+      setEpisodicDays(String(result.episodic_ttl_days));
+      setSemanticDays(String(result.semantic_ttl_days));
+      toast.success("Retention policy saved", `Episodic ${result.episodic_ttl_days} days · Semantic ${result.semantic_ttl_days} days (${result.custom ? "custom" : "default"})`);
+    } catch (reason) {
+      toast.error("Retention policy", reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setRetentionBusy(false);
+    }
+  }, [settings.enginePath, settings.pythonExecutable, retentionProject, episodicDays, semanticDays, toast]);
+
+  useEffect(() => {
+    if (activeTab !== "retention" || !settings.projectId.trim()) return;
+    let cancelled = false;
+    void memoryRetention({
+      enginePath: settings.enginePath, pythonExecutable: settings.pythonExecutable,
+      projectId: settings.projectId.trim(),
+    }).then((result) => {
+      if (cancelled) return;
+      setPolicy(result);
+      setEpisodicDays(String(result.episodic_ttl_days));
+      setSemanticDays(String(result.semantic_ttl_days));
+    }).catch((reason: unknown) => {
+      if (!cancelled) toast.error("Retention policy", reason instanceof Error ? reason.message : String(reason));
+    }).finally(() => {
+      if (!cancelled) setRetentionBusy(false);
+    });
+    return () => { cancelled = true; };
+  }, [activeTab, settings.enginePath, settings.pythonExecutable, settings.projectId, toast]);
+
   const review = async (item: MemoryItem, decision: "approve" | "reject") => {
     if (!window.confirm(`${decision === "approve" ? "Approve" : "Reject"} this pending memory? This changes future retrieval eligibility.`)) return;
     setBusy(true); setError(""); setNotice("");
@@ -766,7 +853,7 @@ export function MemoryPage({ settings }: Pick<WorkflowProps, "settings">) {
   return <>
     <Header title="Project memory" subtitle="Search provenance-backed memory, review pending extraction and resolve contradictions explicitly."/>
     <div className="kx-engine-status is-connected"><span className="kx-status-dot"/><strong>Project scope</strong><span>{settings.projectId}</span><span className="kx-strip-spacer"/><label className="kw-reviewer">Reviewer <input value={reviewer} onChange={event => setReviewer(event.target.value)} /></label></div>
-    <div className="kw-tabs" role="tablist" aria-label="Memory views"><button role="tab" aria-selected={activeTab === "search"} className={activeTab === "search" ? "active" : ""} onClick={() => setActiveTab("search")}>Search & review</button><button role="tab" aria-selected={activeTab === "conflicts"} className={activeTab === "conflicts" ? "active" : ""} onClick={() => setActiveTab("conflicts")}>Contradictions <span>{conflicts.length}</span></button><button role="tab" aria-selected={activeTab === "benchmark"} className={activeTab === "benchmark" ? "active" : ""} onClick={() => setActiveTab("benchmark")}>Retrieval review</button><button role="tab" aria-selected={activeTab === "quality-benchmark"} className={activeTab === "quality-benchmark" ? "active" : ""} onClick={() => setActiveTab("quality-benchmark")}>Quality labels</button></div>
+    <div className="kw-tabs" role="tablist" aria-label="Memory views"><button role="tab" aria-selected={activeTab === "search"} className={activeTab === "search" ? "active" : ""} onClick={() => setActiveTab("search")}>Search & review</button><button role="tab" aria-selected={activeTab === "conflicts"} className={activeTab === "conflicts" ? "active" : ""} onClick={() => setActiveTab("conflicts")}>Contradictions <span>{conflicts.length}</span></button><button role="tab" aria-selected={activeTab === "benchmark"} className={activeTab === "benchmark" ? "active" : ""} onClick={() => setActiveTab("benchmark")}>Retrieval review</button><button role="tab" aria-selected={activeTab === "quality-benchmark"} className={activeTab === "quality-benchmark" ? "active" : ""} onClick={() => setActiveTab("quality-benchmark")}>Quality labels</button><button role="tab" aria-selected={activeTab === "retention"} className={activeTab === "retention" ? "active" : ""} onClick={() => setActiveTab("retention")}>Retention</button></div>
     {error && <Alert error>{error}</Alert>}{notice && <Alert>{notice}</Alert>}
     {activeTab === "search" ? <section className="kx-panel">
       <form className="kw-memory-search" onSubmit={search}><input aria-label="Search project memory" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search approved project knowledge…"/><label><input type="checkbox" checked={includePending} onChange={event => setIncludePending(event.target.checked)}/> Include pending</label><button className="kx-button kx-button--primary" type="submit" disabled={busy}>{busy ? "Searching…" : "Search memory"}</button></form>
@@ -778,7 +865,16 @@ export function MemoryPage({ settings }: Pick<WorkflowProps, "settings">) {
       </article>)}</div>}
     </section> : activeTab === "conflicts" ? <section className="kx-panel"><div className="kx-panel__head"><div><h2>Open contradiction candidates</h2><p>Heuristic matches only. Human review is required before either side is superseded.</p></div><button className="kx-button kx-button--quiet" onClick={loadConflicts} disabled={busy}><Icon name="refresh" size={14}/> Refresh</button></div>
       {conflicts.length === 0 ? <div className="kx-empty"><Icon name="shield" size={24}/><strong>No open conflicts</strong><p>The engine found no unresolved contradiction candidates for this project.</p></div> : conflicts.map(conflict => <article className="kw-conflict-card" key={conflict.id}><div className="kw-conflict-card__head"><Badge tone="warning">Open conflict</Badge><span>{formatTime(conflict.created_at)}</span></div><p>{conflict.reason}</p><div className="kw-conflict-sides"><div><small>LEFT MEMORY</small><code>{conflict.left_memory_id}</code><button className="kx-button kx-button--quiet" disabled={busy} onClick={() => resolve(conflict, conflict.left_memory_id)}>Keep left</button></div><div><small>RIGHT MEMORY</small><code>{conflict.right_memory_id}</code><button className="kx-button kx-button--quiet" disabled={busy} onClick={() => resolve(conflict, conflict.right_memory_id)}>Keep right</button></div></div></article>)}
-    </section> : activeTab === "benchmark" ? <BenchmarkReviewPanel settings={settings} reviewer={reviewer}/> : <QualityBenchmarkReviewPanel settings={settings} reviewer={reviewer}/>}
+    </section> : activeTab === "benchmark" ? <BenchmarkReviewPanel settings={settings} reviewer={reviewer}/> : activeTab === "retention" ? <section className="kx-panel">
+      <div className="kx-panel__head"><div><h2>Retention policy</h2><p>Show or override the per-project episodic and semantic TTL (in days) used when expiring memory.</p></div><button className="kx-button kx-button--quiet" onClick={loadPolicy} disabled={retentionBusy}><Icon name="refresh" size={14}/> {retentionBusy ? "Loading…" : "Load policy"}</button></div>
+      <form className="kw-memory-search" onSubmit={event => { event.preventDefault(); void loadPolicy(); }}><input aria-label="Project ID for retention policy" value={retentionProject} onChange={event => setRetentionProject(event.target.value)} placeholder="Project ID"/><button className="kx-button kx-button--quiet" type="submit" disabled={retentionBusy || !retentionProject.trim()}>{retentionBusy ? "Loading…" : "Load policy"}</button></form>
+      {policy && <div className="kx-evidence-list"><p>Effective policy for <code>{retentionProject.trim() || settings.projectId}</code> <Badge tone={policy.custom ? "warning" : "passed"}>{policy.custom ? "Custom" : "Default"}</Badge></p><code>Episodic TTL {policy.episodic_ttl_days} days · Semantic TTL {policy.semantic_ttl_days} days</code></div>}
+      <form className="kw-memory-search" onSubmit={savePolicy}>
+        <label>Episodic days <input aria-label="Episodic TTL in days" type="number" min={1} step={1} value={episodicDays} onChange={event => setEpisodicDays(event.target.value)} placeholder="days"/></label>
+        <label>Semantic days <input aria-label="Semantic TTL in days" type="number" min={1} step={1} value={semanticDays} onChange={event => setSemanticDays(event.target.value)} placeholder="days"/></label>
+        <button className="kx-button kx-button--primary" type="submit" disabled={retentionBusy || (!episodicDays.trim() && !semanticDays.trim())}>{retentionBusy ? "Saving…" : "Save policy"}</button>
+      </form>
+    </section> : <QualityBenchmarkReviewPanel settings={settings} reviewer={reviewer}/>}
   </>;
 }
 

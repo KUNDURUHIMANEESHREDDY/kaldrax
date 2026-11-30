@@ -12,6 +12,25 @@ from .budgets import BudgetExceeded, BudgetReservation, RunBudget
 
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
+_LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_allowed_base_url(url: str) -> bool:
+    """HTTPS is always allowed; plain http only for loopback hosts (local providers).
+
+    Credentials, query strings, and fragments are rejected for every scheme.
+    """
+    parsed = urlsplit(url)
+    if not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        return False
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme == "http":
+        return parsed.hostname.lower() in _LOOPBACK_HOSTNAMES
+    return False
+
 
 class ChatClient(Protocol):
     def complete(self, *, system_prompt: str, user_prompt: str) -> str:
@@ -56,15 +75,11 @@ class OpenAICompatibleClient:
         if not model.strip():
             raise ValueError("model must not be empty")
         parsed = urlsplit(base_url)
-        if (
-            parsed.scheme != "https"
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("base_url must be an HTTPS URL without credentials, query, or fragment")
+        if not _is_allowed_base_url(base_url):
+            raise ValueError(
+                "base_url must be an HTTPS URL (or http on a loopback host such as "
+                "localhost) without credentials, query, or fragment"
+            )
         if timeout <= 0:
             raise ValueError("timeout must be greater than zero")
         if max_tokens < 1:

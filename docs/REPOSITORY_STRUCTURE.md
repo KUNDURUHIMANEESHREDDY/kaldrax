@@ -17,7 +17,14 @@ kaldrax/
 │   │   ├── 0005-budgeted-sandbox-agent-runtime.md
 │   │   ├── 0006-memory-quality-evaluation.md
 │   │   ├── 0007-repository-engineering-loop.md
-│   │   └── 0008-repository-intelligence.md
+│   │   ├── 0008-repository-intelligence.md
+│   │   ├── 0009-executable-dependency-plans.md
+│   │   ├── 0010-task-file-scope-enforcement.md
+│   │   ├── 0011-autonomous-task-recovery.md
+│   │   ├── 0012-full-repository-verification.md
+│   │   ├── 0013-packaged-python-engine.md
+│   │   ├── 0014-cross-platform-packaging.md
+│   │   └── 0015-engine-desktop-versioning.md
 │   ├── PRD.md
 │   ├── ARCHITECTURE.md
 │   ├── DEVELOPMENT_LOG.md
@@ -88,15 +95,20 @@ The native application is maintained in `desktop/` and shares this repository wi
 desktop/
 ├── public/
 ├── src/
+│   ├── App.tsx
+│   ├── main.tsx
 │   ├── components/
+│   ├── hooks/
 │   ├── lib/
 │   ├── pages/
-│   ├── store/
 │   └── styles/
 ├── src-tauri/
 │   ├── capabilities/
 │   ├── icons/
-│   └── src/
+│   ├── src/
+│   ├── tests/
+│   ├── tauri.conf.json
+│   └── tauri.windows.conf.json
 ├── package.json
 ├── package-lock.json
 ├── index.html

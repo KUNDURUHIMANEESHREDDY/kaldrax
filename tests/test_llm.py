@@ -69,6 +69,26 @@ def test_client_validates_configuration():
             OpenAICompatibleClient(api_key="key", model="model", base_url=base_url)
 
 
+def test_client_allows_https_and_loopback_http_base_urls_only():
+    for base_url in (
+        "https://api.openai.com/v1",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:11434",
+        "http://[::1]:11434/v1",
+    ):
+        client = OpenAICompatibleClient(api_key="key", model="model", base_url=base_url)
+        assert client.base_url == base_url.rstrip("/")
+    for base_url in (
+        "http://example.com",
+        "http://localhost.example.com",
+        "http://127.0.0.1.evil.test",
+        "https://user:password@api.openai.com/v1",
+        "http://user@localhost:11434/v1",
+    ):
+        with pytest.raises(ValueError, match="HTTPS"):
+            OpenAICompatibleClient(api_key="key", model="model", base_url=base_url)
+
+
 class FakeChatClient:
     def __init__(self, output):
         self.output = output

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import pkg from "../../package.json";
 
 export type RunStatus = "passed" | "failed" | "limit_reached";
 export type OperationStatus = "running" | "cancelling" | "completed" | "failed" | "cancelled";
@@ -30,6 +31,56 @@ export interface RunReport {
 }
 export interface EngineStatus {
   connected: boolean; enginePath: string; pythonExecutable: string; engineVersion: string; dataPath: string; bundled: boolean;
+}
+
+type SemVerTuple = [number, number, number];
+
+function parseSemVerTuple(version: string): SemVerTuple | null {
+  const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/.exec(version.trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+}
+
+function compareSemVer(a: SemVerTuple, b: SemVerTuple): number {
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Minimal semver range check for engine/desktop compatibility (ADR 0015).
+ * Accepts space-separated comparators over X.Y.Z literals (e.g. ">=0.6.0 <0.7.0")
+ * and a bare "X.Y.Z" range meaning exact match. An empty range means no
+ * constraint. A leading "v" and prerelease/build suffixes are ignored.
+ */
+export function engineVersionSatisfies(version: string, range: string): boolean {
+  const trimmedRange = range.trim();
+  if (!trimmedRange) return true;
+  const parsed = parseSemVerTuple(version);
+  if (!parsed) return false;
+  return trimmedRange.split(/\s+/).every(token => {
+    const match = /^(>=|<=|>|<|==|=)?v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/.exec(token);
+    if (!match) return false;
+    const bound: SemVerTuple = [Number(match[2]), Number(match[3] ?? 0), Number(match[4] ?? 0)];
+    const cmp = compareSemVer(parsed, bound);
+    switch (match[1] ?? "=") {
+      case ">=": return cmp >= 0;
+      case "<=": return cmp <= 0;
+      case ">": return cmp > 0;
+      case "<": return cmp < 0;
+      default: return cmp === 0; // "=" / "==" / bare X.Y.Z exact match
+    }
+  });
+}
+
+interface KaldraxPackageManifest {
+  kaldraxEngine?: { compatibleRange?: string };
+}
+
+/** Engine version range this desktop build supports, declared in package.json (ADR 0015). */
+export function getEngineCompatibleRange(): string {
+  return (pkg as KaldraxPackageManifest).kaldraxEngine?.compatibleRange?.trim() ?? "";
 }
 export interface TaskRunRequest {
   enginePath: string; pythonExecutable: string; objective: string;
@@ -189,6 +240,11 @@ export interface MemoryConflict {
   id: string; left_memory_id: string; right_memory_id: string;
   reason: string; status: string; created_at: string; resolution?: string | null;
 }
+export interface RetentionPolicy {
+  episodic_ttl_days: number;
+  semantic_ttl_days: number;
+  custom: boolean;
+}
 export interface RepositoryStatus {
   root: string; branch: string; head: string; clean: boolean;
   status: string; changes: Array<{ code: string; path: string }>;
@@ -250,6 +306,13 @@ export async function memoryReview(input: {
   enginePath: string; pythonExecutable: string; memoryId: string; decision: "approve" | "reject"; reviewer: string;
 }): Promise<Record<string, unknown>> {
   return invoke<Record<string, unknown>>("memory_review", input);
+}
+export async function memoryRetention(args: {
+  enginePath: string; pythonExecutable: string; projectId: string;
+  episodicDays?: number; semanticDays?: number;
+}): Promise<RetentionPolicy> {
+  const { enginePath, pythonExecutable, projectId, episodicDays, semanticDays } = args;
+  return invoke<RetentionPolicy>("memory_retention", { enginePath, pythonExecutable, projectId, episodicDays, semanticDays });
 }
 
 export async function benchmarkReviewState(input: {

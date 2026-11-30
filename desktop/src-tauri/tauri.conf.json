@@ -29,10 +29,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "msi",
-      "nsis"
-    ],
+    "targets": "all",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -41,8 +38,13 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../build/windows/kaldrax-engine/": "kaldrax-engine/",
       "../../benchmarks/": "benchmarks/"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
     }
   }
 }

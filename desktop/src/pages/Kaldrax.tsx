@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Icon, type IconName } from "../components/Icons";
 import {
   cancelOperation,
+  engineVersionSatisfies,
+  getEngineCompatibleRange,
   getOperation,
   getRunReport,
   listRuns,
@@ -16,6 +18,7 @@ import {
   type RunStatus,
   type TaskRunRequest,
 } from "../lib/engine";
+import { useToast } from "../hooks/useToast";
 import {
   MemoryPage, OperationPanel, RepositoryPage, SandboxPage, TeamRunsPage,
   type WorkflowSettings,
@@ -205,6 +208,7 @@ function KaldraxShell() {
   const [busyLabel, setBusyLabel] = useState("");
   const [error, setError] = useState("");
   const [operation, setOperation] = useState<OperationSnapshot | null>(null);
+  const toast = useToast();
 
   useEffect(() => { localStorage.setItem(settingsKey, JSON.stringify(settings)); }, [settings]);
   const refreshRuns = useCallback(async () => {
@@ -304,6 +308,20 @@ function KaldraxShell() {
   const operationRunning = operation?.status === "running" || operation?.status === "cancelling";
   const navigateToRun = (id: string) => navigate("/runs/" + id);
   const connected = Boolean(engineStatus);
+  const engineCompatible = engineStatus?.connected
+    ? engineVersionSatisfies(engineStatus.engineVersion ?? "", getEngineCompatibleRange())
+    : true;
+  const compatToastKey = useRef("");
+  useEffect(() => {
+    if (!engineStatus?.connected || engineCompatible) { compatToastKey.current = ""; return; }
+    const key = `${engineStatus.engineVersion}::${getEngineCompatibleRange()}`;
+    if (compatToastKey.current === key) return;
+    compatToastKey.current = key;
+    toast.error(
+      `Engine v${engineStatus.engineVersion} is outside the supported range`,
+      `This desktop build supports engine ${getEngineCompatibleRange()}. Packaged builds enforce this policy; in development the warning can be ignored at your own risk.`,
+    );
+  }, [engineStatus, engineCompatible, toast]);
   const runtimeSettings = engineStatus ? { ...settings, enginePath: engineStatus.enginePath, pythonExecutable: engineStatus.pythonExecutable } : settings;
 
   return <div className={`kx-app ${navExpanded ? "kx-app--nav-expanded" : ""}`}>
@@ -321,8 +339,14 @@ function KaldraxShell() {
       <button className="kx-rail-toggle" type="button" aria-label={navExpanded ? "Collapse sidebar" : "Expand sidebar"} aria-expanded={navExpanded} onClick={() => setNavExpanded(value => !value)}><Icon name={navExpanded ? "chevrons-left" : "chevrons-right"} size={17}/></button>
     </aside>
     <main className="kx-main">
-      <header className="kx-topbar"><div className="kx-breadcrumb"><span>KALDRAX</span><Icon name="chevron-right" size={13}/><strong>{title}</strong></div><div className="kx-topbar__actions"><span className={`kx-engine-pill ${connected ? "online" : ""}`}><i/>{connected ? `Engine v${engineStatus?.engineVersion}` : "Engine offline"}</span><button className="kx-icon-button" aria-label="Notifications"><Icon name="bell" size={19}/></button><span className="kx-avatar kx-avatar--top">KX</span></div></header>
+      <header className="kx-topbar"><div className="kx-breadcrumb"><span>KALDRAX</span><Icon name="chevron-right" size={13}/><strong>{title}</strong></div><div className="kx-topbar__actions"><span className={`kx-engine-pill ${connected ? "online" : ""}`}><i/>{connected ? `Engine v${engineStatus?.engineVersion}` : "Engine offline"}</span><span className="kx-avatar kx-avatar--top">KX</span></div></header>
       <div className="kx-content">
+        {engineStatus?.connected && !engineCompatible && (
+          <div className="kx-alert kx-alert--error" role="alert" style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14, fontWeight: 500 }}>
+            <Icon name="alert-triangle" size={17}/>
+            <span><strong>Engine version incompatible.</strong> Detected engine v{engineStatus.engineVersion} is outside the supported range {getEngineCompatibleRange()}. Packaged builds refuse to run with this engine; in development the warning can be ignored at your own risk.</span>
+          </div>
+        )}
         {operation && <OperationPanel operation={operation} onCancel={cancelCurrentOperation}/>}
         <Routes>
           <Route path="/" element={<OverviewPage reports={reports} connected={connected} bundled={Boolean(engineStatus?.bundled)} busy={busy || operationRunning} onDemo={launchDemo} onNewTask={() => navigate("/tasks")} onOpenRun={navigateToRun} error={error}/>} />

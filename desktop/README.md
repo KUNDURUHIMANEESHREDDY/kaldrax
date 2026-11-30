@@ -51,6 +51,9 @@ npm run dev
 ### Engine connection
 Settings verifies the packaged frozen CLI when installed, or the selected Python executable/source checkout in development mode. Packaged mode resolves the executable from Tauri's resource directory and launches it directly; no webview shell access is introduced.
 
+### Engine version compatibility
+The desktop declares the engine versions it supports as a semver range in `package.json` (`kaldraxEngine.compatibleRange`, currently `>=0.6.0 <0.7.0`; see ADR 0015). When the detected engine version reported by `verify_engine` falls outside that range, the app shows a persistent warning banner at the top of the content area and fires an error toast; in development the warning can be ignored, while packaged builds refuse to run with an out-of-range engine. The range must be bumped in the same release commit as the engine contract changes.
+
 ### Offline demo
 Overview can run the real Python CLI's credential-free demo. It uses the Python engine's deterministic demo executor/evaluator, persists a run report and SQLite episodic memory, then opens the resulting report.
 
@@ -63,7 +66,7 @@ The Task Builder maps to the v0.5 task contract and CLI:
 - optional agent namespace
 - memory retrieval limit
 
-A key issued by the configured model provider, an executor model and a different evaluator model are required only for live LLM-backed tasks. This is not a KALDRAX service/account key. The offline demo, local SQLite memory and deterministic benchmarks do not require provider credentials. The provider key is held in React state for the current app session and passed to the local Rust bridge as a child-process environment value. It is not stored in LocalStorage or reports. LLM prompts and candidate content are sent to the configured provider. This integration currently accepts HTTPS provider endpoints; direct loopback Ollama support is not implemented yet. Offline workflows do not require a provider key.
+A key issued by the configured model provider, an executor model and a different evaluator model are required only for live LLM-backed tasks. This is not a KALDRAX service/account key. The offline demo, local SQLite memory and deterministic benchmarks do not require provider credentials. The provider key is held in React state for the current app session and passed to the local Rust bridge as a child-process environment value. It is not stored in LocalStorage or reports. LLM prompts and candidate content are sent to the configured provider. Loopback HTTP providers (Ollama-style) are supported via `KALDRAX_BASE_URL=http://localhost:11434/v1`; all non-loopback non-HTTPS URLs are rejected. Offline workflows do not require a provider key.
 
 ### Run history and details
 Runs are read from actual JSON files in the OS application-data directory under `.kaldrax/runs/`. Run detail displays the engine event sequence, iteration evaluations, criterion evidence quotes, final candidate and provider budget/usage when the report includes it. The candidate is a text artifact and does not imply repository files were changed.
@@ -97,7 +100,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 npm run desktop:build
 ```
 
-Windows installers are generated under `src-tauri/target/release/bundle/` (MSI and NSIS).
+Windows installers (MSI and NSIS) are generated under `src-tauri/target/release/bundle/`. CI also builds Linux (AppImage, deb) and macOS (dmg, app) bundles; the frozen engine resource is bundled for Windows only via `src-tauri/tauri.windows.conf.json`, so macOS/Linux builds resolve the engine from a source checkout or an operator-configured path (see ADR 0014). All installers remain unsigned.
 
 ## Design and UX decisions
 

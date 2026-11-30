@@ -200,7 +200,8 @@ class SQLiteMemoryStore:
     """SQLite-backed local memory with project and optional agent isolation.
 
     By default episodic records expire after 365 days and semantic records
-    after 180 days. Approval refreshes the verification timestamp and expiry.
+    after 180 days; a per-project retention policy (project_retention table)
+    overrides those TTLs. Approval refreshes the verification timestamp and expiry.
     A configured embedding provider enables hybrid retrieval; lexical search
     remains available when a hosted embedding provider is unconfigured or has not indexed older records.
     """
@@ -259,6 +260,14 @@ class SQLiteMemoryStore:
             )"""
         )
         self._connection.execute(
+            """CREATE TABLE IF NOT EXISTS project_retention (
+                project_id TEXT PRIMARY KEY,
+                episodic_ttl_days INTEGER NOT NULL,
+                semantic_ttl_days INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
+        self._connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_project_type ON memories(project_id, memory_type)"
         )
         self._connection.execute(
@@ -306,7 +315,7 @@ class SQLiteMemoryStore:
         now = datetime.now(timezone.utc)
         expires_at = record.expires_at
         if expires_at is None:
-            ttl = self.ttl_days.get(record.memory_type)
+            ttl = self._effective_ttl_days(record.project_id, record.memory_type)
             if ttl is not None:
                 expires_at = (now + timedelta(days=ttl)).isoformat()
         embedding = self._embedding_for(_memory_text(record))
@@ -469,7 +478,7 @@ class SQLiteMemoryStore:
         confidence = max(record.confidence, 0.9) if decision == "approve" else min(record.confidence, 0.1)
         metadata = dict(record.metadata)
         metadata.update({"reviewed_by": reviewer, "review_decision": decision, "reviewed_at": now.isoformat()})
-        ttl = self.ttl_days.get(record.memory_type)
+        ttl = self._effective_ttl_days(record.project_id, record.memory_type)
         expires_at = (now + timedelta(days=ttl)).isoformat() if decision == "approve" and ttl else record.expires_at
         with self._connection:
             self._connection.execute(
@@ -566,17 +575,106 @@ class SQLiteMemoryStore:
         assert resolved_row is not None
         return self._conflict_from_row(resolved_row)
 
-    def expire_stale(self, project_id: str | None = None) -> int:
+    def set_retention_policy(
+        self, project_id: str,
+        episodic_ttl_days: int | None = None, semantic_ttl_days: int | None = None,
+    ) -> dict[str, Any]:
+        """Upsert the per-project retention policy and return the effective policy."""
+        if not project_id.strip():
+            raise ValueError("project_id must not be empty")
+        for name, value in (
+            ("episodic_ttl_days", episodic_ttl_days),
+            ("semantic_ttl_days", semantic_ttl_days),
+        ):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError(f"{name} must be a positive integer")
+        current = self.get_retention_policy(project_id)
+        if episodic_ttl_days is None and semantic_ttl_days is None:
+            return current
+        effective_episodic = episodic_ttl_days if episodic_ttl_days is not None else current["episodic_ttl_days"]
+        effective_semantic = semantic_ttl_days if semantic_ttl_days is not None else current["semantic_ttl_days"]
         now = _utc_now()
-        sql = """UPDATE memories SET status = 'expired', updated_at = ?
-                 WHERE status IN ('active', 'pending') AND expires_at IS NOT NULL AND expires_at <= ?"""
-        params: list[Any] = [now, now]
+        with self._connection:
+            self._connection.execute(
+                """INSERT INTO project_retention (project_id, episodic_ttl_days, semantic_ttl_days, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(project_id) DO UPDATE SET
+                       episodic_ttl_days = excluded.episodic_ttl_days,
+                       semantic_ttl_days = excluded.semantic_ttl_days,
+                       updated_at = excluded.updated_at""",
+                (project_id, effective_episodic, effective_semantic, now),
+            )
+        return self.get_retention_policy(project_id)
+
+    def get_retention_policy(self, project_id: str) -> dict[str, Any]:
+        """Return the effective retention policy, falling back to the store defaults."""
+        if not project_id.strip():
+            raise ValueError("project_id must not be empty")
+        custom = self._custom_retention(project_id)
+        if custom is None:
+            return {
+                "episodic_ttl_days": self.ttl_days[MemoryType.EPISODIC],
+                "semantic_ttl_days": self.ttl_days[MemoryType.SEMANTIC],
+                "custom": False,
+            }
+        return {
+            "episodic_ttl_days": custom[0],
+            "semantic_ttl_days": custom[1],
+            "custom": True,
+        }
+
+    def _custom_retention(self, project_id: str) -> tuple[int, int] | None:
+        row = self._connection.execute(
+            "SELECT episodic_ttl_days, semantic_ttl_days FROM project_retention WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return int(row["episodic_ttl_days"]), int(row["semantic_ttl_days"])
+
+    def _effective_ttl_days(self, project_id: str, memory_type: MemoryType) -> int | None:
+        custom = self._custom_retention(project_id)
+        if custom is not None:
+            return custom[0] if memory_type is MemoryType.EPISODIC else custom[1]
+        return self.ttl_days.get(memory_type)
+
+    def expire_stale(self, project_id: str | None = None) -> int:
+        now = datetime.now(timezone.utc)
+        now_str = now.isoformat()
+        sql = (
+            "SELECT id, project_id, memory_type, created_at, expires_at FROM memories "
+            "WHERE status IN ('active', 'pending')"
+        )
+        params: list[Any] = []
         if project_id is not None:
             sql += " AND project_id = ?"
             params.append(project_id)
+        rows = self._connection.execute(sql, params).fetchall()
+        policies: dict[str, tuple[int, int] | None] = {}
+        stale_ids: list[str] = []
+        for row in rows:
+            owner = row["project_id"]
+            if owner not in policies:
+                policies[owner] = self._custom_retention(owner)
+            expires_at = _parse_datetime(row["expires_at"])
+            if expires_at is not None and expires_at <= now:
+                stale_ids.append(row["id"])
+                continue
+            custom = policies[owner]
+            if custom is None:
+                continue
+            ttl = custom[0] if MemoryType(row["memory_type"]) is MemoryType.EPISODIC else custom[1]
+            created_at = _parse_datetime(row["created_at"])
+            if created_at is not None and created_at + timedelta(days=ttl) <= now:
+                stale_ids.append(row["id"])
+        if not stale_ids:
+            return 0
         with self._connection:
-            cursor = self._connection.execute(sql, params)
-        return int(cursor.rowcount)
+            self._connection.executemany(
+                "UPDATE memories SET status = 'expired', updated_at = ? WHERE id = ?",
+                [(now_str, memory_id) for memory_id in stale_ids],
+            )
+        return len(stale_ids)
 
     def reindex_embeddings(self, project_id: str | None = None, batch_size: int = 32) -> int:
         if self.embedder is None:

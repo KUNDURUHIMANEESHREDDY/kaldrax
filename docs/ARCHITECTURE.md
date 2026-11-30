@@ -80,7 +80,7 @@ Memory content and retrieved prompts are untrusted historical data. The executor
 - KALDRAX does not install or run local language or embedding models; semantic retrieval requires a configured hosted embeddings API.
 - Hybrid retrieval is a single-vector SQLite scan, suited to a local project memory store; it is not a distributed vector index.
 - Confidence is an estimated probability supplied by the extractor. The expanded synthetic extraction fixture has 30 cases and 70 proposed expected claims; calibration metrics on this fixture are descriptive, not proof of population calibration.
-- Freshness defaults are fixed by memory type in this release; per-project retention policy UI is deferred.
+- Freshness defaults are fixed by memory type (episodic 365 days, semantic 180 days), but a per-project retention policy is configurable via `kaldrax memory retention --project P [--episodic-days N] [--semantic-days M]`; the policy is stored in the `project_retention` table and applied to record expiry (`expires_at` on new records and the `memory expire` maintenance command). A desktop UI panel for it is planned.
 - The contradiction detector covers a defined vocabulary of oppositions and similarity thresholds, but can miss contextual, temporal, modal, and domain-specific contradictions or generate false positives.
 - Extraction match terms are deterministic rubric annotations; they are interpretable but do not fully score paraphrastic semantic equivalence.
 - Both bundled memory corpora are synthetic curated regression fixtures. A representative production-quality assessment still needs privacy-reviewed real project queries, relevance labels, and extractor reviews.

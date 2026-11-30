@@ -41,7 +41,7 @@
 - Passing unit tests or installer smoke is not a penetration test.
 - A model privacy screen does not guarantee a dataset contains no sensitive information.
 - Provider-side retention and training policies are controlled by the configured provider, not by KALDRAX.
-- The current packaged build target is Windows x64; this review does not establish macOS or Linux installer support.
+- The frozen engine is packaged for Windows x64 only. CI also builds macOS and Linux desktop bundles without a bundled engine (ADR 0014), but this review does not establish installer support or engine bundling for those platforms.
 
 
 ## Packaged process selection hardening

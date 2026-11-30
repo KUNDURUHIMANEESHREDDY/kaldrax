@@ -9,13 +9,17 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::path::BaseDirectory;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, Runtime, State};
+
+pub mod validate;
+
+use validate::{is_text_file_allowed, is_valid_run_id, safe_runs_path, validate_sandbox_limits};
 
 static OPERATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AppInfo {
+pub struct AppInfo {
     app: &'static str,
     version: &'static str,
     platform: &'static str,
@@ -73,7 +77,7 @@ struct TeamRunRequest {
     sandbox_timeout_seconds: Option<u16>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 struct OperationSnapshot {
     operation_id: String,
@@ -103,6 +107,52 @@ struct OperationManager {
     operations: Mutex<HashMap<String, Arc<Operation>>>,
 }
 
+impl OperationManager {
+    fn get_snapshot(&self, operation_id: &str) -> Result<OperationSnapshot, String> {
+        let operations = self
+            .operations
+            .lock()
+            .map_err(|_| "Operation manager is unavailable.".to_string())?;
+        let operation = operations
+            .get(operation_id)
+            .ok_or_else(|| "Operation was not found or is no longer available.".to_string())?;
+        let snapshot = operation
+            .snapshot
+            .lock()
+            .map_err(|_| "Operation status is unavailable.".to_string())?
+            .clone();
+        Ok(snapshot)
+    }
+
+    fn request_cancel(&self, operation_id: &str) -> Result<OperationSnapshot, String> {
+        let operations = self
+            .operations
+            .lock()
+            .map_err(|_| "Operation manager is unavailable.".to_string())?;
+        let operation = operations
+            .get(operation_id)
+            .ok_or_else(|| "Operation was not found or is no longer available.".to_string())?;
+        operation.cancelled.store(true, Ordering::Relaxed);
+        if let Some(cancel_file) = operation.cancel_file.as_ref() {
+            if let Some(parent) = cancel_file.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(cancel_file, b"cancel");
+        } else if let Ok(mut child_slot) = operation.child.lock() {
+            if let Some(child) = child_slot.as_mut() {
+                let _ = child.kill();
+            }
+        }
+        let mut snapshot = operation
+            .snapshot
+            .lock()
+            .map_err(|_| "Operation status is unavailable.".to_string())?;
+        snapshot.status = "cancelling".to_string();
+        snapshot.message = "Cancellation requested.".to_string();
+        Ok(snapshot.clone())
+    }
+}
+
 #[tauri::command]
 fn get_app_info() -> AppInfo {
     AppInfo {
@@ -123,7 +173,7 @@ fn is_packaged_engine_root(engine_root: &Path) -> bool {
     packaged_engine_executable(engine_root).is_file()
 }
 
-fn packaged_engine_root(app: &AppHandle) -> Option<PathBuf> {
+fn packaged_engine_root<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     let executable = app
         .path()
         .resolve("kaldrax-engine/kaldrax-engine.exe", BaseDirectory::Resource)
@@ -148,7 +198,7 @@ fn validate_source_engine_path(engine_path: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn validate_engine_path(app: &AppHandle, engine_path: &str) -> Result<PathBuf, String> {
+fn validate_engine_path<R: Runtime>(app: &AppHandle<R>, engine_path: &str) -> Result<PathBuf, String> {
     let path = Path::new(engine_path)
         .canonicalize()
         .map_err(|_| "KALDRAX engine directory does not exist or cannot be opened.".to_string())?;
@@ -176,8 +226,8 @@ fn python_command(python_executable: &str, engine_path: &Path) -> Command {
     command
 }
 
-fn engine_command(
-    app: &AppHandle,
+fn engine_command<R: Runtime>(
+    app: &AppHandle<R>,
     engine_path: &Path,
     python_executable: &str,
 ) -> Result<Command, String> {
@@ -229,7 +279,7 @@ fn engine_version(engine_path: &Path) -> String {
     version.unwrap_or_else(|| "unknown".to_string())
 }
 
-fn app_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
+fn app_data_directory<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let path = app
         .path()
         .app_data_dir()
@@ -239,26 +289,26 @@ fn app_data_directory(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn state_directory(app: &AppHandle) -> Result<PathBuf, String> {
+fn state_directory<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let path = app_data_directory(app)?.join(".kaldrax");
     fs::create_dir_all(&path)
         .map_err(|error| format!("Cannot create KALDRAX state directory: {error}"))?;
     Ok(path)
 }
 
-fn memory_database(app: &AppHandle) -> Result<PathBuf, String> {
+fn memory_database<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     Ok(state_directory(app)?.join("memory.sqlite3"))
 }
 
-fn report_directory(app: &AppHandle) -> Result<PathBuf, String> {
+fn report_directory<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let path = state_directory(app)?.join("runs");
     fs::create_dir_all(&path)
         .map_err(|error| format!("Cannot create run history directory: {error}"))?;
     Ok(path)
 }
 
-fn migrate_legacy_state(
-    app: &AppHandle,
+fn migrate_legacy_state<R: Runtime>(
+    app: &AppHandle<R>,
     runtime_root: &Path,
     runtime_executable: &str,
     source_state_directory: &Path,
@@ -286,8 +336,8 @@ fn migrate_legacy_state(
     Ok(())
 }
 
-fn cli_json(
-    app: &AppHandle,
+fn cli_json<R: Runtime>(
+    app: &AppHandle<R>,
     engine_path: &Path,
     python_executable: &str,
     args: &[String],
@@ -350,8 +400,8 @@ fn now_timestamp() -> String {
     format!("{seconds}")
 }
 
-fn start_cli_operation(
-    app: &AppHandle,
+fn start_cli_operation<R: Runtime>(
+    app: &AppHandle<R>,
     manager: &OperationManager,
     engine_path: &str,
     python_executable: &str,
@@ -889,13 +939,7 @@ fn start_sandbox_run(
     manager: State<'_, OperationManager>,
 ) -> Result<OperationSnapshot, String> {
     let _root = validate_engine_path(&app, &engine_path)?;
-    if !(1..=120).contains(&timeout_seconds)
-        || !(64..=1024).contains(&memory_mb)
-        || !(0.25..=2.0).contains(&cpu_count)
-        || !(16..=128).contains(&pids_limit)
-    {
-        return Err("Sandbox limits are outside the supported ranges.".to_string());
-    }
+    let _limits = validate_sandbox_limits(timeout_seconds, memory_mb, cpu_count, pids_limit)?;
     let selected = Path::new(&source_path)
         .canonicalize()
         .map_err(|_| "Selected Python file does not exist.".to_string())?;
@@ -909,9 +953,8 @@ fn start_sandbox_run(
     }
     let source =
         fs::read(&selected).map_err(|error| format!("Cannot read source file: {error}"))?;
-    if source.len() > 1_000_000 {
-        return Err("Source file exceeds the 1 MB sandbox limit.".to_string());
-    }
+    is_text_file_allowed(&selected, source.len() as u64)
+        .map_err(|_| "Source file exceeds the 1 MB sandbox limit.".to_string())?;
     let operation_id = format!(
         "sandbox-{}-{}",
         now_timestamp(),
@@ -966,19 +1009,7 @@ fn get_operation(
     operation_id: String,
     manager: State<'_, OperationManager>,
 ) -> Result<OperationSnapshot, String> {
-    let operations = manager
-        .operations
-        .lock()
-        .map_err(|_| "Operation manager is unavailable.".to_string())?;
-    let operation = operations
-        .get(&operation_id)
-        .ok_or_else(|| "Operation was not found or is no longer available.".to_string())?;
-    let snapshot = operation
-        .snapshot
-        .lock()
-        .map_err(|_| "Operation status is unavailable.".to_string())?
-        .clone();
-    Ok(snapshot)
+    manager.get_snapshot(&operation_id)
 }
 
 #[tauri::command]
@@ -986,31 +1017,7 @@ fn cancel_operation(
     operation_id: String,
     manager: State<'_, OperationManager>,
 ) -> Result<OperationSnapshot, String> {
-    let operations = manager
-        .operations
-        .lock()
-        .map_err(|_| "Operation manager is unavailable.".to_string())?;
-    let operation = operations
-        .get(&operation_id)
-        .ok_or_else(|| "Operation was not found or is no longer available.".to_string())?;
-    operation.cancelled.store(true, Ordering::Relaxed);
-    if let Some(cancel_file) = operation.cancel_file.as_ref() {
-        if let Some(parent) = cancel_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(cancel_file, b"cancel");
-    } else if let Ok(mut child_slot) = operation.child.lock() {
-        if let Some(child) = child_slot.as_mut() {
-            let _ = child.kill();
-        }
-    }
-    let mut snapshot = operation
-        .snapshot
-        .lock()
-        .map_err(|_| "Operation status is unavailable.".to_string())?;
-    snapshot.status = "cancelling".to_string();
-    snapshot.message = "Cancellation requested.".to_string();
-    Ok(snapshot.clone())
+    manager.request_cancel(&operation_id)
 }
 
 #[tauri::command]
@@ -1087,26 +1094,29 @@ fn list_team_runs(app: AppHandle, engine_path: String) -> Result<Vec<Value>, Str
     Ok(reports)
 }
 
-#[tauri::command]
-fn get_run_report(app: AppHandle, engine_path: String, run_id: String) -> Result<Value, String> {
-    if run_id.is_empty()
-        || !run_id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '-')
-    {
+/// Load and parse one run report from `runs_dir`, guarded against path
+/// traversal. Kept free of Tauri state so it is unit-testable directly.
+fn load_run_report(runs_dir: &Path, run_id: &str) -> Result<Value, String> {
+    if !is_valid_run_id(run_id) {
         return Err("Invalid run identifier.".to_string());
     }
-    let _root = validate_engine_path(&app, &engine_path)?;
-    let report_path = report_directory(&app)?.join(format!("{run_id}.json"));
-    let canonical = report_path
-        .canonicalize()
-        .map_err(|_| "Run report was not found.".to_string())?;
-    if !canonical.starts_with(report_directory(&app)?) {
-        return Err("Run report path is outside the engine artifacts directory.".to_string());
-    }
+    let canonical = safe_runs_path(runs_dir, run_id)?;
     let content = fs::read_to_string(&canonical)
         .map_err(|error| format!("Cannot read run report: {error}"))?;
     serde_json::from_str(&content).map_err(|error| format!("Run report JSON is invalid: {error}"))
+}
+
+#[tauri::command]
+fn get_run_report<R: Runtime>(
+    app: AppHandle<R>,
+    engine_path: String,
+    run_id: String,
+) -> Result<Value, String> {
+    if !is_valid_run_id(&run_id) {
+        return Err("Invalid run identifier.".to_string());
+    }
+    let _root = validate_engine_path(&app, &engine_path)?;
+    load_run_report(&report_directory(&app)?, &run_id)
 }
 
 #[tauri::command]
@@ -1320,7 +1330,7 @@ fn memory_search(
 ) -> Result<Value, String> {
     let root = validate_engine_path(&app, &engine_path)?;
     if project_id.trim().is_empty() || query.trim().is_empty() || !(1..=50).contains(&limit) {
-        return Err("Project ID and query are required; limit must be 1–50.".to_string());
+        return Err("Project ID and query are required; limit must be 1â€“50.".to_string());
     }
     let mut args = vec![
         "memory".to_string(),
@@ -1430,6 +1440,36 @@ fn memory_resolve_conflict(
 }
 
 #[tauri::command]
+async fn memory_retention(
+    app: AppHandle,
+    engine_path: String,
+    python_executable: String,
+    project_id: String,
+    episodic_days: Option<u32>,
+    semantic_days: Option<u32>,
+) -> Result<Value, String> {
+    let root = validate_engine_path(&app, &engine_path)?;
+    if project_id.trim().is_empty() {
+        return Err("Project ID is required.".to_string());
+    }
+    let mut args = vec![
+        "memory".to_string(),
+        "retention".to_string(),
+        "--project".to_string(),
+        project_id,
+        "--memory-db".to_string(),
+        memory_database(&app)?.to_string_lossy().into_owned(),
+    ];
+    if let Some(days) = episodic_days {
+        args.extend(["--episodic-days".to_string(), days.to_string()]);
+    }
+    if let Some(days) = semantic_days {
+        args.extend(["--semantic-days".to_string(), days.to_string()]);
+    }
+    cli_json(&app, &root, &python_executable, &args, &[])
+}
+
+#[tauri::command]
 fn repository_status(
     app: AppHandle,
     engine_path: String,
@@ -1503,13 +1543,12 @@ fn repository_apply_file(
     expected_sha256: Option<String>,
 ) -> Result<Value, String> {
     let root = validate_engine_path(&app, &engine_path)?;
-    if content.len() > 1_000_000 {
-        return Err("Edited file exceeds the 1 MB limit.".to_string());
-    }
     let staging = state_directory(&app)?.join("desktop-edits");
     fs::create_dir_all(&staging).map_err(|error| format!("Cannot stage file edit: {error}"))?;
     let sequence = OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let staged_file = staging.join(format!("edit-{sequence}.txt"));
+    is_text_file_allowed(&staged_file, content.len() as u64)
+        .map_err(|_| "Edited file exceeds the 1 MB limit.".to_string())?;
     fs::write(&staged_file, content).map_err(|error| format!("Cannot stage file edit: {error}"))?;
     let mut args = vec![
         "repo".to_string(),
@@ -1560,6 +1599,7 @@ pub fn run() {
             memory_conflicts,
             memory_review,
             memory_resolve_conflict,
+            memory_retention,
             benchmark_review_state,
             benchmark_review_update,
             quality_review_state,
@@ -1603,5 +1643,97 @@ mod packaged_engine_tests {
         );
 
         fs::remove_dir_all(&root).expect("test engine directory is removed");
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock is available")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kaldrax-lib-test-{tag}-{unique}"));
+        fs::create_dir_all(&dir).expect("temp dir is created");
+        dir
+    }
+
+    #[test]
+    fn app_info_reports_kaldrax_identity() {
+        let info = get_app_info();
+        assert_eq!(info.app, "KALDRAX");
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(!info.platform.is_empty());
+        assert!(!info.arch.is_empty());
+    }
+
+    #[test]
+    fn run_report_rejects_invalid_run_ids_before_touching_the_fs() {
+        let root = temp_dir("bad-ids");
+        for bad in [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "with space",
+            "under_score",
+            "dot.json",
+        ] {
+            let result = load_run_report(&root, bad);
+            let error = result.expect_err("invalid run id must be rejected");
+            assert!(
+                error.contains("Invalid run identifier"),
+                "unexpected error for {bad:?}: {error}"
+            );
+        }
+        fs::remove_dir_all(&root).expect("temp dir is removed");
+    }
+
+    #[test]
+    fn run_report_rejects_traversal_and_missing_files() {
+        let root = temp_dir("run-report");
+        let runs = root.join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(root.join("secret.json"), b"{}").unwrap();
+        fs::write(runs.join("ok-1.json"), br#"{"runId":"ok-1"}"#).unwrap();
+
+        let report = load_run_report(&runs, "ok-1").expect("existing report loads");
+        assert_eq!(report["runId"], "ok-1");
+
+        // Layer 1: the run-id format check rejects traversal before any fs access.
+        let error = load_run_report(&runs, "../secret").expect_err("traversal must fail");
+        assert!(
+            error.contains("Invalid run identifier"),
+            "unexpected error: {error}"
+        );
+        // Layer 2: even if a bad id reached the path resolver, the canonical
+        // containment check rejects escapes (covered directly in validate.rs).
+        let error = safe_runs_path(&runs, "../secret").expect_err("traversal must fail");
+        assert!(error.contains("outside the engine artifacts directory"));
+
+        let error = load_run_report(&runs, "missing").expect_err("missing must fail");
+        assert!(error.contains("not found"));
+
+        fs::remove_dir_all(&root).expect("temp dir is removed");
+    }
+
+    #[test]
+    fn get_operation_reports_missing_operation() {
+        let manager = OperationManager::default();
+        let error = manager
+            .get_snapshot("op-missing")
+            .expect_err("unknown operation must be rejected");
+        assert!(error.contains("not found"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn cancel_operation_reports_missing_operation() {
+        let manager = OperationManager::default();
+        let error = manager
+            .request_cancel("op-missing")
+            .expect_err("unknown operation must be rejected");
+        assert!(error.contains("not found"), "unexpected error: {error}");
     }
 }

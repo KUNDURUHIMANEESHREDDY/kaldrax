@@ -344,3 +344,87 @@ def test_v3_database_migrates_in_place(tmp_path):
     assert record.confidence == 0.7
     assert store.search("keep old memory", project_id="p")
     store.close()
+
+
+def test_retention_policy_falls_back_to_defaults_when_unset(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "memory.sqlite3")
+    assert store.get_retention_policy("demo") == {
+        "episodic_ttl_days": 365, "semantic_ttl_days": 180, "custom": False,
+    }
+    store.close()
+
+
+def test_retention_policy_set_get_roundtrip_and_partial_update(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "memory.sqlite3")
+    policy = store.set_retention_policy("demo", episodic_ttl_days=30)
+    assert policy == {"episodic_ttl_days": 30, "semantic_ttl_days": 180, "custom": True}
+    policy = store.set_retention_policy("demo", semantic_ttl_days=10)
+    assert policy == {"episodic_ttl_days": 30, "semantic_ttl_days": 10, "custom": True}
+    assert store.get_retention_policy("demo")["custom"] is True
+    assert store.get_retention_policy("other")["custom"] is False
+    with pytest.raises(ValueError, match="positive integer"):
+        store.set_retention_policy("demo", episodic_ttl_days=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        store.set_retention_policy("demo", semantic_ttl_days=-5)
+    with pytest.raises(ValueError, match="project_id"):
+        store.set_retention_policy(" ", episodic_ttl_days=5)
+    store.close()
+
+
+def test_custom_retention_overrides_expires_at_of_new_records(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "memory.sqlite3")
+    store.set_retention_policy("demo", episodic_ttl_days=7, semantic_ttl_days=3)
+    episodic = MemoryRecord.create(
+        project_id="demo", memory_type=MemoryType.EPISODIC, content="Episode note",
+    )
+    semantic = MemoryRecord.create(
+        project_id="demo", memory_type=MemoryType.SEMANTIC, content="Lesson: custom retention",
+    )
+    control = MemoryRecord.create(
+        project_id="other", memory_type=MemoryType.EPISODIC, content="Episode note other",
+    )
+    for record in (episodic, semantic, control):
+        store.save(record)
+    for record, days in ((episodic, 7), (semantic, 3)):
+        saved = store.get(record.id)
+        delta = datetime.fromisoformat(saved.expires_at) - datetime.fromisoformat(saved.created_at)
+        assert abs(delta.total_seconds() - days * 86400) < 60
+    default_expiry = datetime.fromisoformat(store.get(control.id).expires_at)
+    default_created = datetime.fromisoformat(control.created_at)
+    assert abs((default_expiry - default_created).total_seconds() - 365 * 86400) < 60
+    store.close()
+
+
+def test_approval_refreshes_expiry_with_custom_retention(tmp_path):
+    store = SQLiteMemoryStore(tmp_path / "memory.sqlite3")
+    store.set_retention_policy("demo", semantic_ttl_days=14)
+    pending = MemoryRecord.create(
+        project_id="demo", memory_type=MemoryType.SEMANTIC,
+        content="Lesson: approval uses the project retention policy",
+        status=MemoryStatus.PENDING,
+    )
+    store.save(pending)
+    approved = store.review(pending.id, "approve", "reviewer-1")
+    delta = datetime.fromisoformat(approved.expires_at) - datetime.fromisoformat(approved.verified_at)
+    assert abs(delta.total_seconds() - 14 * 86400) < 60
+    store.close()
+
+
+def test_expire_stale_respects_custom_project_retention(tmp_path):
+    from dataclasses import replace
+
+    store = SQLiteMemoryStore(tmp_path / "memory.sqlite3")
+    store.set_retention_policy("demo", episodic_ttl_days=5)
+    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    custom_record = MemoryRecord.create(
+        project_id="demo", memory_type=MemoryType.EPISODIC, content="Aged episode note",
+    )
+    default_record = MemoryRecord.create(
+        project_id="control", memory_type=MemoryType.EPISODIC, content="Aged episode note",
+    )
+    store.save(replace(custom_record, created_at=old))
+    store.save(replace(default_record, created_at=old))
+    assert store.expire_stale() == 1
+    assert store.get(custom_record.id).status is MemoryStatus.EXPIRED
+    assert store.get(default_record.id).status is MemoryStatus.ACTIVE
+    store.close()

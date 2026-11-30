@@ -9,6 +9,20 @@ description = "Autonomous engineering infrastructure for building, evaluating, a
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Code Generators",
+  "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/kaldrax/kaldrax"
+Repository = "https://github.com/kaldrax/kaldrax"
+Issues = "https://github.com/kaldrax/kaldrax/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

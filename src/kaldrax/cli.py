@@ -7,6 +7,7 @@ import threading
 from dataclasses import asdict
 from pathlib import Path
 
+from . import __version__
 from .agents import MultiAgentCoordinator
 from .benchmark import load_cases, run_benchmark
 from .budgets import RunBudget
@@ -1029,6 +1030,7 @@ def _orchestrate(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="kaldrax", description="KALDRAX engineering harness")
+    parser.add_argument("--version", action="version", version=f"kaldrax {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     demo = commands.add_parser("demo", help="run the offline recursive-loop demonstration")
@@ -1086,6 +1088,12 @@ def main() -> int:
     consolidate = memory_actions.add_parser("consolidate", help="merge exact duplicate memories")
     consolidate.add_argument("--project", default=None)
     consolidate.add_argument("--memory-db", type=Path, default=_state_path("memory.sqlite3"))
+
+    retention = memory_actions.add_parser("retention", help="show or set the per-project retention policy")
+    retention.add_argument("--project", required=True)
+    retention.add_argument("--episodic-days", type=int, default=None, help="custom episodic TTL in days")
+    retention.add_argument("--semantic-days", type=int, default=None, help="custom semantic TTL in days")
+    retention.add_argument("--memory-db", type=Path, default=_state_path("memory.sqlite3"))
 
     benchmark = memory_actions.add_parser("benchmark", help="measure retrieval quality on an annotated engineering corpus")
     benchmark.add_argument("--dataset", type=Path, default=Path("benchmarks/memory_retrieval_engineering_v2.json"))
@@ -1772,6 +1780,25 @@ def main() -> int:
                     "duplicates_removed": removed,
                     "remaining": memory_store.count(project_id=args.project),
                 }, indent=2))
+                return 0
+
+            if args.memory_action == "retention":
+                if args.episodic_days is not None and args.episodic_days < 1:
+                    parser.error("--episodic-days must be a positive integer")
+                if args.semantic_days is not None and args.semantic_days < 1:
+                    parser.error("--semantic-days must be a positive integer")
+                try:
+                    if args.episodic_days is None and args.semantic_days is None:
+                        policy = memory_store.get_retention_policy(args.project)
+                    else:
+                        policy = memory_store.set_retention_policy(
+                            args.project,
+                            episodic_ttl_days=args.episodic_days,
+                            semantic_ttl_days=args.semantic_days,
+                        )
+                except ValueError as exc:
+                    parser.error(str(exc))
+                print(json.dumps(policy, indent=2))
                 return 0
         finally:
             memory_store.close()

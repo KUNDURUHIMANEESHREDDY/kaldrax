@@ -1,0 +1,70 @@
+name: KALDRAX Release (PyPI)
+
+# Publishes the Python package to PyPI on version tags and on manual dispatch.
+# Before first use, the PyPI project "kaldrax" must be configured for trusted
+# publishing (GitHub OIDC): on PyPI go to Your projects -> kaldrax -> Publishing
+# and add this repository (owner/name), this workflow file name, and the
+# environment "pypi" below. No password or API token is stored in GitHub.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC token required for PyPI trusted publishing
+
+jobs:
+  build:
+    name: Build wheel and sdist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build tooling
+        run: python -m pip install build twine
+
+      - name: Build wheel and sdist from pyproject.toml
+        run: python -m build
+
+      - name: Validate distributions
+        run: twine check dist/*
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaldrax-pypi-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI via trusted publishing
+    needs: build
+    runs-on: ubuntu-latest
+    # Create a GitHub environment named "pypi" (Settings -> Environments) so
+    # protection rules / required reviewers can gate production publishes.
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write # lets pypa/gh-action-pypi-publish mint the OIDC token
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kaldrax-pypi-dist
+          path: dist
+
+      # Default trusted publishing: no password/API token is passed; the action
+      # exchanges the GitHub OIDC id-token for a short-lived PyPI upload token.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

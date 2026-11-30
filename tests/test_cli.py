@@ -3,6 +3,7 @@ import subprocess
 
 import pytest
 
+from kaldrax import __version__
 from kaldrax.cli import _state_path, main
 from kaldrax.memory import MemoryRecord, MemoryStatus, MemoryType, SQLiteMemoryStore
 
@@ -598,3 +599,65 @@ def test_orchestrate_full_verification_preflights_docker_before_provider_clients
         cli._orchestrate(args)
 
     assert [event[0] for event in events] == ["workspace", "clean-checkout", "sandbox", "preflight"]
+
+
+def test_cli_version_flag_prints_package_version(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["kaldrax", "--version"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"kaldrax {__version__}"
+
+
+def test_memory_retention_cli_shows_default_policy(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("KALDRAX_EMBEDDING_MODEL", raising=False)
+    database = tmp_path / "memory.sqlite3"
+    monkeypatch.setattr("sys.argv", [
+        "kaldrax", "memory", "retention", "--project", "demo",
+        "--memory-db", str(database),
+    ])
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"episodic_ttl_days": 365, "semantic_ttl_days": 180, "custom": False}
+
+
+def test_memory_retention_cli_sets_then_shows_custom_policy(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("KALDRAX_EMBEDDING_MODEL", raising=False)
+    database = tmp_path / "memory.sqlite3"
+    monkeypatch.setattr("sys.argv", [
+        "kaldrax", "memory", "retention", "--project", "demo",
+        "--episodic-days", "30", "--semantic-days", "10",
+        "--memory-db", str(database),
+    ])
+    assert main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"episodic_ttl_days": 30, "semantic_ttl_days": 10, "custom": True}
+
+    monkeypatch.setattr("sys.argv", [
+        "kaldrax", "memory", "retention", "--project", "demo",
+        "--memory-db", str(database),
+    ])
+    assert main() == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown == {"episodic_ttl_days": 30, "semantic_ttl_days": 10, "custom": True}
+
+    monkeypatch.setattr("sys.argv", [
+        "kaldrax", "memory", "retention", "--project", "other",
+        "--episodic-days", "7", "--memory-db", str(database),
+    ])
+    assert main() == 0
+    partial = json.loads(capsys.readouterr().out)
+    assert partial == {"episodic_ttl_days": 7, "semantic_ttl_days": 180, "custom": True}
+
+
+def test_memory_retention_cli_rejects_non_positive_days(tmp_path, monkeypatch):
+    monkeypatch.delenv("KALDRAX_EMBEDDING_MODEL", raising=False)
+    database = tmp_path / "memory.sqlite3"
+    for flag, value in (("--episodic-days", "0"), ("--semantic-days", "-3")):
+        monkeypatch.setattr("sys.argv", [
+            "kaldrax", "memory", "retention", "--project", "demo",
+            flag, value, "--memory-db", str(database),
+        ])
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2

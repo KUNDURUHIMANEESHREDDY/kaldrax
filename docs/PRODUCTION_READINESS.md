@@ -1,7 +1,7 @@
 # KALDRAX Production Readiness
 
 **Status:** Active engineering plan; not a claim that the current build is production-ready.
-**Initial distribution target:** Windows x64 desktop, inferred from the current MSI/NSIS bundle configuration. Other platforms remain a later expansion unless the release target changes.
+**Initial distribution target:** Windows x64 desktop with the bundled frozen engine. Cross-platform desktop bundles are built in CI per [ADR 0014](adr/0014-cross-platform-packaging.md) — Windows MSI/NSIS, Linux AppImage/deb, macOS dmg/app — but the frozen engine is bundled for Windows only (`tauri.windows.conf.json`); macOS/Linux builds resolve the engine from a source checkout or an operator-configured path. All installers remain unsigned. The Python package is published to PyPI on `v*.*.*` tags via trusted publishing in `.github/workflows/release.yml`.
 
 ## Product boundary
 
@@ -19,7 +19,7 @@ The repository already contains the v0.6 Python engine and a Tauri 2 + React des
 - Repository patch generation, file-scope enforcement, disposable Docker verification, reviewer/evaluator gates, and explicit patch application.
 - Desktop workflows for offline demo, runs, memory, team execution, sandbox operations, and repository inspection/editing.
 
-The baseline credential-free CI run (44872710002, commit eea0b6d) passed Python 3.11 and 3.13 tests, deterministic quality checks, the Python 3.13 Docker integration steps, desktop lint, and the Vite production build. The portable-default change (44873241896, commit d1a98a5) also passed both Python jobs and desktop lint/build. The optional live-provider smoke test and tag-only memory release-threshold job were skipped. CI now also builds and smoke-tests a frozen Windows engine prototype; it does not yet build or install the native Tauri MSI/NSIS installer.
+The baseline credential-free CI run (44872710002, commit eea0b6d) passed Python 3.11 and 3.13 tests, deterministic quality checks, the Python 3.13 Docker integration steps, desktop lint, and the Vite production build. The portable-default change (44873241896, commit d1a98a5) also passed both Python jobs and desktop lint/build. The optional live-provider smoke test and tag-only memory release-threshold job were skipped. CI also builds and smoke-tests the frozen Windows engine, builds the native Tauri MSI/NSIS installers, installs the NSIS package on a clean Windows runner, and builds Linux (AppImage/deb) and macOS (dmg/app) desktop bundles (engine resource Windows-only, see ADR 0014).
 
 ## Release blockers and workstreams
 
@@ -29,7 +29,7 @@ The baseline credential-free CI run (44872710002, commit eea0b6d) passed Python 
 
 **Acceptance:**
 - A clean supported Windows machine can install and launch KALDRAX without Git, a pre-existing Python installation, or a separately cloned source repository.
-- The installer includes a reproducible engine build and its runtime dependencies; the packaged engine version is embedded and displayed. The desktop package is currently 0.1.0 while the Python engine is 0.6.0, so a formal compatibility/versioning policy still needs to be defined before release.
+- The installer includes a reproducible engine build and its runtime dependencies; the packaged engine version is embedded and displayed. The desktop/engine compatibility policy is defined by [ADR 0015](adr/0015-engine-desktop-versioning.md): `desktop/package.json` declares `kaldraxEngine.compatibleRange` (currently `>=0.6.0 <0.7.0`) and the desktop shows a warning banner when the detected engine version is outside the range; the range must be bumped in the same release commit as the engine contract changes.
 - The offline demo, local memory, report listing, and credential-free operations work immediately after installation.
 - The packaged engine is invoked through fixed executable/argument paths, not shell-interpreted strings.
 - MSI and NSIS packages are built in CI and tested on a clean Windows runner.
@@ -43,7 +43,7 @@ The baseline credential-free CI run (44872710002, commit eea0b6d) passed Python 
 
 **Remaining acceptance:**
 - First-run onboarding distinguishes bundled engine detection, developer source checkout, repository selection, and optional provider configuration. Installed GUI startup and automatic bundled-engine detection are verified in Windows CI. Source/Python selectors are hidden for bundled mode.
-- Add direct loopback Ollama support without a credential; remote HTTPS endpoints still require a provider-issued key. Live provider setup remains optional.
+- Loopback HTTP providers (Ollama-style) are supported without a credential via `KALDRAX_BASE_URL=http://localhost:11434/v1` (`localhost`, `127.0.0.1`, `::1`); all non-loopback non-HTTPS URLs are rejected, and remote HTTPS endpoints still require a provider-issued key. Live provider setup remains optional.
 - No user-specific absolute paths appear in shipped defaults, examples, or release configuration.
 - A missing engine, interpreter, Docker daemon, or provider credential produces a clear capability-specific state rather than a generic application failure.
 - Provider credentials remain session-only until a separately reviewed secure-credential-storage design is approved.
@@ -79,7 +79,7 @@ The baseline credential-free CI run (44872710002, commit eea0b6d) passed Python 
 ### P5 — Release engineering
 
 **Acceptance:**
-- CI builds, tests, and archives versioned MSI/NSIS artifacts from a clean source revision.
+- CI builds, tests, and archives versioned desktop artifacts from a clean source revision: Windows MSI/NSIS, Linux AppImage/deb, and macOS dmg/app (all unsigned), plus the frozen Windows engine; `v*.*.*` tags publish the Python package to PyPI via trusted publishing (`.github/workflows/release.yml`).
 - Release artifacts include SHA-256 checksums, version/commit metadata, and a software-component inventory.
 - Installer upgrade, repair, uninstall, and retained-user-data behavior are tested.
 - Code signing and trusted update delivery are evaluated before public distribution.
@@ -104,6 +104,8 @@ P1 portability is underway and can proceed independently. Provider configuration
 **Selected for the Windows x64 packaging prototype:** build the Python CLI as a PyInstaller one-folder (`--onedir`) console executable and include its complete output directory as a Tauri bundle resource. The Rust backend will launch the packaged executable directly through a fixed executable path and argument vector, preserving the existing native child-process progress/cancellation model. The webview will not receive a shell execution capability.
 
 Use one-folder mode first rather than a one-file executable. PyInstaller documents that one-file mode extracts into a temporary directory at startup and starts more slowly; its documentation recommends validating one-folder mode first because it is easier to diagnose. The Tauri resource API supports bundling directories and resolving them from Rust. References: [Tauri resources](https://v2.tauri.app/develop/resources/), [Tauri sidecars](https://v2.tauri.app/develop/sidecar/), and [PyInstaller operating modes](https://www.pyinstaller.org/en/stable/operating-mode.html).
+
+Cross-platform packaging is decided in [ADR 0014](adr/0014-cross-platform-packaging.md): `bundle.targets` is `"all"` with per-platform `--bundles` in CI, the frozen-engine resource lives in `tauri.windows.conf.json` (Windows-only), `webviewInstallMode` is `{ "type": "downloadBootstrapper", "silent": true }`, and `.github/workflows/release.yml` publishes to PyPI on `v*.*.*` tags via trusted publishing. Installers remain unsigned on all platforms.
 
 Prototype constraints:
 - Build on a Windows x64 runner with a pinned Python 3.13 patch release and pinned PyInstaller version; do not cross-compile the frozen executable.

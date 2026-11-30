@@ -45,7 +45,7 @@ $env:KALDRAX_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
 kaldrax memory reindex --project kaldrax-core
 ```
 
-The adapter calls the hosted `POST /embeddings` endpoint and stores returned vectors in the local SQLite database. It requires HTTPS and never targets a local model server. Embedding configuration is optional: when `KALDRAX_EMBEDDING_MODEL` is unset, KALDRAX uses lexical retrieval and makes no embedding requests. When the model changes, run `memory reindex`; vectors from different model or endpoint identities are not compared.
+The adapter calls the hosted `POST /embeddings` endpoint and stores returned vectors in the local SQLite database. Base URLs must be HTTPS; plain `http` is accepted only for loopback hosts (`localhost`, `127.0.0.1`, `::1`), e.g. an Ollama-style local server at `http://localhost:11434/v1`. KALDRAX never installs or runs a local model itself. Embedding configuration is optional: when `KALDRAX_EMBEDDING_MODEL` is unset, KALDRAX uses lexical retrieval and makes no embedding requests. When the model changes, run `memory reindex`; vectors from different model or endpoint identities are not compared.
 
 Embedding requests send project memory text to the configured provider. Do not enable hosted embeddings for projects whose memory must remain entirely on-device. No vector database or additional Python package is required.
 
@@ -59,7 +59,7 @@ Required environment variables:
 - \`KALDRAX_MODEL\` — executor model identifier
 - \`KALDRAX_EVALUATOR_MODEL\` — a different model identifier for evaluation
 
-Optional provider variables include `KALDRAX_BASE_URL`, `KALDRAX_TIMEOUT_SECONDS`, `KALDRAX_MAX_TOKENS`, and `KALDRAX_TOKEN_PARAMETER`. Hosted embedding variables are `KALDRAX_EMBEDDING_MODEL`, optional `KALDRAX_EMBEDDING_API_KEY`, optional `KALDRAX_EMBEDDING_BASE_URL`, and `KALDRAX_EMBEDDING_TIMEOUT_SECONDS`.
+Optional provider variables include `KALDRAX_BASE_URL`, `KALDRAX_TIMEOUT_SECONDS`, `KALDRAX_MAX_TOKENS`, and `KALDRAX_TOKEN_PARAMETER`. Hosted embedding variables are `KALDRAX_EMBEDDING_MODEL`, optional `KALDRAX_EMBEDDING_API_KEY`, optional `KALDRAX_EMBEDDING_BASE_URL`, and `KALDRAX_EMBEDDING_TIMEOUT_SECONDS`. Provider base URLs (`KALDRAX_BASE_URL` and `KALDRAX_EMBEDDING_BASE_URL`) must be HTTPS, except loopback `http` URLs (`localhost`, `127.0.0.1`, `::1`) which are allowed for local providers such as Ollama; every other non-HTTPS URL, and any URL with embedded credentials, a query string, or a fragment, is rejected.
 
 \`\`\`powershell
 $env:KALDRAX_API_KEY = "..."
@@ -106,6 +106,17 @@ kaldrax memory reindex --project kaldrax-core
 kaldrax memory expire --project kaldrax-core
 kaldrax memory consolidate --project kaldrax-core
 \`\`\`
+
+### Per-project retention policy
+
+Episodic records default to a 365-day lifetime and semantic records to 180 days. Override the TTLs for one project and inspect the effective policy (printed as JSON with a `custom` flag):
+
+\`\`\`powershell
+kaldrax memory retention --project kaldrax-core
+kaldrax memory retention --project kaldrax-core --episodic-days 90 --semantic-days 30
+\`\`\`
+
+A custom policy applies to newly saved records (their `expires_at`) and to `kaldrax memory expire`; projects without a custom policy keep the defaults.
 
 Run the bundled retrieval benchmark:
 
@@ -278,6 +289,8 @@ The GitHub Actions matrix runs on Python 3.11 and 3.13, executes the full test s
 - [ADR 0008: Repository intelligence and dependency mapping](docs/adr/0008-repository-intelligence.md)
 - [ADR 0010: Task file-scope enforcement](docs/adr/0010-task-file-scope-enforcement.md)
 - [ADR 0011: Autonomous task recovery and replanning](docs/adr/0011-autonomous-task-recovery.md)
+- [ADR 0014: Cross-platform desktop packaging and PyPI distribution](docs/adr/0014-cross-platform-packaging.md)
+- [ADR 0015: Engine–desktop version compatibility range](docs/adr/0015-engine-desktop-versioning.md)
 - [Repository structure](docs/REPOSITORY_STRUCTURE.md)
 
 
@@ -439,9 +452,9 @@ The workspace filters secret/runtime/build paths, refuses path traversal and sym
 
 The native desktop application now lives in `desktop/` alongside the Python engine in this repository. It is built with React 19, TypeScript, Vite, Rust and Tauri 2, and invokes the Python package in the repository root through the local CLI.
 
-### Run the desktop app (Windows)
+### Run the desktop app
 
-Requirements: Node.js 20.19+ or 22.12+, Rust stable, Windows WebView2 Runtime, Microsoft C++ Build Tools, and Python 3.11+.
+Requirements: Node.js 20.19+ or 22.12+, Rust stable, and Python 3.11+. On Windows also install the WebView2 Runtime and Microsoft C++ Build Tools.
 
 ```powershell
 python -m pip install -e ".[dev]"
@@ -468,7 +481,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 npm run desktop:build
 ```
 
-Windows installers are emitted under `desktop/src-tauri/target/release/bundle/`. See [desktop/README.md](desktop/README.md), [desktop/DESIGN.md](desktop/DESIGN.md), [desktop/UX-CONTRACT.md](desktop/UX-CONTRACT.md), and [desktop/ENGINEERING-WORKFLOW-UI.md](desktop/ENGINEERING-WORKFLOW-UI.md) for setup, design and integration boundaries.
+CI builds desktop installers/bundles for Windows (MSI, NSIS), Linux (AppImage, deb) and macOS (dmg, app) under `desktop/src-tauri/target/release/bundle/`; the frozen Python engine is bundled for Windows only via `desktop/src-tauri/tauri.windows.conf.json`, so macOS/Linux builds use a source checkout or an operator-configured engine path. All installers remain unsigned. See [ADR 0014: Cross-platform packaging](docs/adr/0014-cross-platform-packaging.md) for the packaging decision, and `.github/workflows/release.yml`, which publishes the Python package to PyPI on `v*.*.*` tags via trusted publishing. The desktop checks the engine version against `kaldraxEngine.compatibleRange` in `desktop/package.json` and shows a warning banner on mismatch ([ADR 0015](docs/adr/0015-engine-desktop-versioning.md)). See [desktop/README.md](desktop/README.md), [desktop/DESIGN.md](desktop/DESIGN.md), [desktop/UX-CONTRACT.md](desktop/UX-CONTRACT.md), and [desktop/ENGINEERING-WORKFLOW-UI.md](desktop/ENGINEERING-WORKFLOW-UI.md) for setup, design and integration boundaries.
 
 
 ## Dependency-aware parallel orchestration
