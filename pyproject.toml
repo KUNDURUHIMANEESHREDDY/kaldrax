@@ -20,9 +20,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kaldrax/kaldrax"
-Repository = "https://github.com/kaldrax/kaldrax"
-Issues = "https://github.com/kaldrax/kaldrax/issues"
+Homepage = "https://github.com/KUNDURUHIMANEESHREDDY/kaldrax"
+Repository = "https://github.com/KUNDURUHIMANEESHREDDY/kaldrax"
+Issues = "https://github.com/KUNDURUHIMANEESHREDDY/kaldrax/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
