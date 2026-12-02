@@ -230,7 +230,7 @@ jobs:
       # so this job does not require build/windows/kaldrax-engine. The app resolves
       # the engine from a source checkout / operator-configured path via verify_engine.
       - name: Build Linux desktop bundles
-        run: npx tauri build -- --bundles appimage,deb
+        run: npx tauri build --bundles appimage,deb
 
       - name: Upload Linux desktop bundles
         if: success()
@@ -272,7 +272,7 @@ jobs:
       # so this job does not require build/windows/kaldrax-engine. The app resolves
       # the engine from a source checkout / operator-configured path via verify_engine.
       - name: Build macOS desktop bundles
-        run: npx tauri build -- --bundles dmg,app
+        run: npx tauri build --bundles dmg,app
 
       - name: Upload macOS desktop bundles
         if: success()
